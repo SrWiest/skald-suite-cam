@@ -1,7 +1,10 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod crypto;
 mod model;
 mod onvif;
 mod player;
+mod proc;
 mod rtsp;
 
 use model::Device;
@@ -14,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Condvar, Mutex,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -27,6 +30,7 @@ struct S {
     devices: Vec<Device>,
     pw: String,
     conf: PathBuf,
+    legacy_titles_cache: Option<PathBuf>,
     status: HashMap<String, (String, i32)>,
     editing: Option<usize>,
     chans: Vec<(usize, u32)>, // mosaico: (índice do dispositivo, canal)
@@ -47,10 +51,20 @@ struct S {
     player_dev: String,
     blocked: bool,
     legacy_unencrypted: bool,
+    legacy_plain_path: Option<PathBuf>,
     monitor_started: bool,
     need_thumbs: bool,
+    video_open: bool,
+    ext_video_open: usize,
+    closing: bool,
+    dl_stop: Option<Arc<AtomicBool>>,
     _lock: Option<File>,
 }
+const MIN_PASS_LEN: usize = 8;
+const BEFORE_IMPORT_PREFIX: &str = "devices.conf.before-import-";
+const BEFORE_IMPORT_SUFFIX: &str = ".bak";
+const TITLES_MIGRATED_MARKER: &str = ".titles-migrated";
+const LEGACY_ORIGIN_FILE: &str = ".legado-origem";
 type Sh = Arc<Mutex<S>>;
 static FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LOCK_UNTIL: AtomicU64 = AtomicU64::new(0); // bloqueio: 30s × (falhas-4) a partir da 5ª
@@ -133,7 +147,7 @@ fn ptz_send(target: Arc<onvif::Ptz>, cmd: Option<(f64, f64, f64)>, w: Weak<MainW
 fn ptz_flush() {
     let (tx, rx) = mpsc::sync_channel(1);
     if ptz_queue_tx().lock().unwrap().send(PtzQueueItem::Flush(tx)).is_ok() {
-        let _ = rx.recv_timeout(Duration::from_secs(10));
+        let _ = rx.recv_timeout(Duration::from_secs(2));
     }
 }
 
@@ -188,15 +202,41 @@ fn stop_and_invalidate_ptz(s: &mut S, w: &Weak<MainWindow>) {
 
 static TOAST_GEN: AtomicU64 = AtomicU64::new(0);
 
-fn toast(w: &Weak<MainWindow>, msg: impl Into<String>) {
+fn toast_for_then(
+    w: &Weak<MainWindow>,
+    msg: impl Into<String>,
+    secs: u64,
+    on_done: Option<Box<dyn FnOnce() + Send>>,
+) {
     let msg = msg.into();
     let gid = TOAST_GEN.fetch_add(1, SeqCst) + 1;
     let _ = w.upgrade_in_event_loop(move |ui| { ui.set_toast(msg.into()); ui.set_toast_on(true); });
     let w = w.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(3));
-        if TOAST_GEN.load(SeqCst) == gid { let _ = w.upgrade_in_event_loop(|ui| ui.set_toast_on(false)); }
+        std::thread::sleep(Duration::from_secs(secs));
+        if TOAST_GEN.load(SeqCst) == gid {
+            let _ = w.upgrade_in_event_loop(move |ui| {
+                if TOAST_GEN.load(SeqCst) == gid {
+                    ui.set_toast_on(false);
+                    if let Some(f) = on_done {
+                        f();
+                    }
+                }
+            });
+        }
     });
+}
+
+fn toast_for(w: &Weak<MainWindow>, msg: impl Into<String>, secs: u64) {
+    toast_for_then(w, msg, secs, None);
+}
+
+fn show_legacy_notice(w: &Weak<MainWindow>, conf: PathBuf, msg: impl Into<String>) {
+    toast_for_then(w, msg, 8, Some(Box::new(move || remove_legacy_origin(&conf))));
+}
+
+fn toast(w: &Weak<MainWindow>, msg: impl Into<String>) {
+    toast_for(w, msg, 3);
 }
 
 fn channels(d: &Device) -> u32 { if d.typ == "cam" { 1 } else { d.max.max(1) } }
@@ -206,18 +246,64 @@ pub(crate) fn confirmed_profile(_d: &Device, _ch: u32) -> Option<String> {
     None
 }
 
+#[cfg(any(windows, test))]
+fn is_windows_reserved_stem(s: &str) -> bool {
+    let stem = s.trim().split('.').next().unwrap_or("").trim_end_matches(' ');
+    let up = stem.to_ascii_uppercase();
+    matches!(
+        up.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+#[cfg(windows)]
+fn is_reserved_device_name(base: &Path, d: &Device) -> bool {
+    let tp_stem = rtsp::titles_path(base, d)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    is_windows_reserved_stem(&d.name) || is_windows_reserved_stem(&tp_stem)
+}
+
+fn name_key(name: &str) -> String {
+    let t = name.trim();
+    #[cfg(windows)]
+    { t.to_lowercase() }
+    #[cfg(not(windows))]
+    { t.to_string() }
+}
+
+fn titles_key(base: &Path, d: &Device) -> String {
+    let p = rtsp::titles_path(base, d).to_string_lossy().into_owned();
+    #[cfg(windows)]
+    { p.to_lowercase() }
+    #[cfg(not(windows))]
+    { p }
+}
+
+fn same_titles_path(a: &Device, b: &Device) -> bool {
+    let base = Path::new(".");
+    titles_key(base, a) == titles_key(base, b)
+}
+
 fn check_names(ds: &[Device]) -> Result<(), String> {
     let mut seen_lit: HashMap<String, usize> = HashMap::new();
-    let mut seen_path: HashMap<PathBuf, usize> = HashMap::new();
+    let mut seen_path: HashMap<String, usize> = HashMap::new();
     let base = Path::new(".");
     for (idx, d) in ds.iter().enumerate() {
         let item = idx + 1;
-        let lit = d.name.trim().to_string();
+        #[cfg(windows)]
+        if is_reserved_device_name(base, d) {
+            return Err(format!("item {item}: nome reservado do Windows"));
+        }
+        let lit = name_key(&d.name);
         if let Some(&prev) = seen_lit.get(&lit) {
             return Err(format!("itens {prev} e {item}: nome duplicado"));
         }
         seen_lit.insert(lit, item);
-        let tp = rtsp::titles_path(base, d);
+        let tp = titles_key(base, d);
         if let Some(&prev) = seen_path.get(&tp) {
             return Err(format!("itens {prev} e {item}: conflito de arquivo de títulos"));
         }
@@ -228,13 +314,17 @@ fn check_names(ds: &[Device]) -> Result<(), String> {
 
 pub(crate) fn conflict_indices(ds: &[Device]) -> std::collections::BTreeSet<usize> {
     let mut by_lit: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut by_path: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+    let mut by_path: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut out = std::collections::BTreeSet::new();
     let base = Path::new(".");
     for (i, d) in ds.iter().enumerate() {
-        by_lit.entry(d.name.trim().to_string()).or_default().push(i);
-        by_path.entry(rtsp::titles_path(base, d)).or_default().push(i);
+        #[cfg(windows)]
+        if is_reserved_device_name(base, d) {
+            out.insert(i);
+        }
+        by_lit.entry(name_key(&d.name)).or_default().push(i);
+        by_path.entry(titles_key(base, d)).or_default().push(i);
     }
-    let mut out = std::collections::BTreeSet::new();
     for idxs in by_lit.values().chain(by_path.values()) {
         if idxs.len() > 1 {
             out.extend(idxs.iter().copied());
@@ -321,17 +411,105 @@ fn ensure_not_dangling_or_dir(p: &Path, label: &str) -> Result<bool, String> {
     }
 }
 
-fn copy_exclusive_no_replace(src: &Path, dst: &Path, dir: &Path) -> Result<(), String> {
-    let bytes = std::fs::read(src).map_err(|e| format!("erro ao ler origem da migração: {e}"))?;
-    let tmp = write_exclusive_file(dir, ".mig-", ".tmp", &bytes)?;
-    match std::fs::hard_link(&tmp, dst) {
+pub(crate) fn is_hard_link_unsupported(e: &std::io::Error) -> bool {
+    if matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::CrossesDevices) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(e.raw_os_error(), Some(1 | 18 | 22 | 38 | 95)) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(1 | 5 | 50 | 87)) {
+        return true;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::{c_char, c_int, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    const AT_FDCWD: c_int = -100;
+    const RENAME_NOREPLACE: c_uint = 1;
+
+    unsafe extern "C" {
+        fn renameat2(
+            olddirfd: c_int,
+            oldpath: *const c_char,
+            newdirfd: c_int,
+            newpath: *const c_char,
+            flags: c_uint,
+        ) -> c_int;
+    }
+
+    let c_src = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "caminho contém byte NUL"))?;
+    let c_dst = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "caminho contém byte NUL"))?;
+
+    // SAFETY: c_src e c_dst são CString válidas terminadas em NUL e permanecem vivas durante toda a chamada.
+    let rc = unsafe { renameat2(AT_FDCWD, c_src.as_ptr(), AT_FDCWD, c_dst.as_ptr(), RENAME_NOREPLACE) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn copy_exclusive_bytes_no_replace_with(
+    bytes: &[u8],
+    dst: &Path,
+    dir: &Path,
+    link_fn: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<bool, String> {
+    let tmp = write_exclusive_file(dir, ".mig-", ".tmp", bytes)?;
+    match link_fn(&tmp, dst) {
         Ok(()) => {
             let _ = std::fs::remove_file(&tmp);
-            Ok(())
+            Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let _ = std::fs::remove_file(&tmp);
-            Ok(())
+            Ok(false)
+        }
+        Err(e) if is_hard_link_unsupported(&e) => {
+            #[cfg(target_os = "linux")]
+            {
+                match rename_noreplace(&tmp, dst) {
+                    Ok(()) => Ok(true),
+                    Err(re) if re.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let _ = std::fs::remove_file(&tmp);
+                        Ok(false)
+                    }
+                    Err(re) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        Err(format!("erro ao concluir migração sem sobrescrever: {re}"))
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                // shortcut: fora do Linux não há renameat2(RENAME_NOREPLACE); janela TOCTOU entre symlink_metadata e rename aceita pois só este app (sob lock) cria o destino
+                match std::fs::symlink_metadata(dst) {
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        Ok(false)
+                    }
+                    Err(me) if me.kind() == std::io::ErrorKind::NotFound => {
+                        if let Err(re) = std::fs::rename(&tmp, dst) {
+                            let _ = std::fs::remove_file(&tmp);
+                            return Err(format!("erro ao concluir migração: {re}"));
+                        }
+                        Ok(true)
+                    }
+                    Err(me) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        Err(format!("erro ao concluir migração: {me}"))
+                    }
+                }
+            }
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -340,35 +518,424 @@ fn copy_exclusive_no_replace(src: &Path, dst: &Path, dir: &Path) -> Result<(), S
     }
 }
 
-pub(crate) fn migrate_from(conf: &Path, legacy_src: &Path, cache_old: Option<&Path>) -> Result<(), String> {
-    let dst = conf.join("devices.conf");
-    if !ensure_not_dangling_or_dir(&dst, "devices.conf")?
-        && ensure_not_dangling_or_dir(legacy_src, "cadastro legado")?
-    {
-        copy_exclusive_no_replace(legacy_src, &dst, conf)?;
+fn copy_exclusive_no_replace(src: &Path, dst: &Path, dir: &Path) -> Result<bool, String> {
+    let bytes = std::fs::read(src).map_err(|e| format!("erro ao ler origem da migração: {e}"))?;
+    copy_exclusive_bytes_no_replace_with(&bytes, dst, dir, |a, b| std::fs::hard_link(a, b))
+}
+
+fn encode_partial_name(name: &std::ffi::OsStr) -> String {
+    use std::fmt::Write;
+    fn push_escaped_char(out: &mut String, c: char) {
+        match c {
+            '%' | '\n' | '\r' | '\0' => {
+                let _ = write!(out, "%{:02X}", c as u8);
+            }
+            _ => out.push(c),
+        }
     }
-    let Some(old) = cache_old else { return Ok(()) };
-    match std::fs::read_dir(old) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Ok(()),
-        Ok(entries) => {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.extension().is_some_and(|x| x == "titles") {
-                    let t = conf.join(e.file_name());
-                    if !ensure_not_dangling_or_dir(&t, "arquivo de títulos")? {
-                        let _ = copy_exclusive_no_replace(&p, &t, conf);
-                    }
+    let mut out = String::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        for chunk in name.as_bytes().utf8_chunks() {
+            for c in chunk.valid().chars() {
+                push_escaped_char(&mut out, c);
+            }
+            for &b in chunk.invalid() {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        for res in std::char::decode_utf16(name.encode_wide()) {
+            match res {
+                Ok(c) => push_escaped_char(&mut out, c),
+                Err(e) => {
+                    let _ = write!(out, "%u{:04X}", e.unpaired_surrogate());
                 }
             }
-            Ok(())
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        for c in name.to_string_lossy().chars() {
+            push_escaped_char(&mut out, c);
+        }
+    }
+    out
+}
+
+fn read_partial_migrated(path: &Path) -> Result<std::collections::BTreeSet<String>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(std::collections::BTreeSet::new()),
+        Err(e) => return Err(format!("erro ao ler progresso da migração: {e}")),
+    };
+    Ok(text
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+fn write_partial_migrated(conf: &Path, path: &Path, done: &std::collections::BTreeSet<String>) -> Result<(), String> {
+    let mut buf = String::new();
+    for name in done {
+        buf.push_str(name);
+        buf.push('\n');
+    }
+    let tmp = write_exclusive_file(conf, ".titles-migrated-parcial.", ".tmp", buf.as_bytes())
+        .map_err(|e| format!("erro ao salvar progresso da migração: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("erro ao salvar progresso da migração: {e}"));
+    }
+    Ok(())
+}
+
+fn migrate_titles(conf: &Path, old: &Path) -> Result<(), String> {
+    let marker = conf.join(TITLES_MIGRATED_MARKER);
+    if std::fs::symlink_metadata(&marker).is_ok() {
+        return Ok(());
+    }
+    let partial = conf.join(format!("{TITLES_MIGRATED_MARKER}.parcial"));
+    let Ok(entries) = std::fs::read_dir(old) else {
+        return Ok(());
+    };
+    let mut done = read_partial_migrated(&partial)?;
+    let mut dirty = false;
+    let mut all_ok = true;
+    for entry in entries {
+        let Ok(e) = entry else {
+            all_ok = false;
+            continue;
+        };
+        let p = e.path();
+        if !p.extension().is_some_and(|x| x == "titles") {
+            continue;
+        }
+        let key = encode_partial_name(&e.file_name());
+        if done.contains(&key) {
+            continue;
+        }
+        match std::fs::metadata(&p) {
+            Ok(m) if !m.is_file() => continue,
+            Ok(_) => {}
+            Err(_) => {
+                all_ok = false;
+                continue;
+            }
+        }
+        let t = conf.join(e.file_name());
+        let existed = match ensure_not_dangling_or_dir(&t, "arquivo de títulos") {
+            Ok(v) => v,
+            Err(err) => {
+                if dirty {
+                    let _ = write_partial_migrated(conf, &partial, &done);
+                }
+                return Err(err);
+            }
+        };
+        if existed || copy_exclusive_no_replace(&p, &t, conf).is_ok() {
+            if done.insert(key) {
+                dirty = true;
+            }
+        } else {
+            all_ok = false;
+        }
+    }
+    if all_ok {
+        if let Err(e) = copy_exclusive_bytes_no_replace_with(b"1\n", &marker, conf, |a, b| std::fs::hard_link(a, b)) {
+            if dirty {
+                write_partial_migrated(conf, &partial, &done)
+                    .map_err(|pe| format!("erro ao concluir migração de títulos ({e}); {pe}"))?;
+            }
+        } else {
+            let _ = std::fs::remove_file(&partial);
+        }
+    } else if dirty {
+        write_partial_migrated(conf, &partial, &done)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn path_to_record_bytes(p: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    p.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(windows)]
+fn path_to_record_bytes(p: &Path) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut out = Vec::new();
+    for u in p.as_os_str().encode_wide() {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(not(any(unix, windows)))]
+fn path_to_record_bytes(p: &Path) -> Vec<u8> {
+    p.to_string_lossy().into_owned().into_bytes()
+}
+
+#[cfg(unix)]
+fn path_from_record_bytes(bytes: Vec<u8>) -> Result<PathBuf, String> {
+    use std::os::unix::ffi::OsStringExt;
+    if bytes.is_empty() {
+        return Err("registro de origem do legado está vazio".into());
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+#[cfg(windows)]
+fn path_from_record_bytes(bytes: Vec<u8>) -> Result<PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return Err("registro de origem do legado corrompido".into());
+    }
+    let wide: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&wide)))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn path_from_record_bytes(bytes: Vec<u8>) -> Result<PathBuf, String> {
+    if bytes.is_empty() {
+        return Err("registro de origem do legado está vazio".into());
+    }
+    let s = String::from_utf8(bytes).map_err(|_| "registro de origem do legado inválido".to_string())?;
+    Ok(PathBuf::from(s))
+}
+
+fn write_legacy_origin(conf: &Path, origin: &Path) -> Result<(), String> {
+    let data = path_to_record_bytes(origin);
+    let tmp = write_exclusive_file(conf, ".legado-origem.", ".tmp", &data)
+        .map_err(|e| format!("erro ao registrar origem do legado: {e}"))?;
+    let dst = conf.join(LEGACY_ORIGIN_FILE);
+    if let Err(e) = std::fs::rename(&tmp, &dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("erro ao registrar origem do legado: {e}"));
+    }
+    Ok(())
+}
+
+fn read_legacy_origin(conf: &Path) -> Result<Option<PathBuf>, String> {
+    let p = conf.join(LEGACY_ORIGIN_FILE);
+    if !ensure_not_dangling_or_dir(&p, "registro de origem do legado")? {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&p).map_err(|e| format!("erro ao ler origem do legado: {e}"))?;
+    Ok(Some(path_from_record_bytes(bytes)?))
+}
+
+fn remove_legacy_origin(conf: &Path) {
+    let _ = std::fs::remove_file(conf.join(LEGACY_ORIGIN_FILE));
+}
+
+fn resolve_legacy_plain_path(conf: &Path, kind: &ConfKind, cwd_legacy: &Path) -> Result<Option<PathBuf>, String> {
+    if matches!(kind, ConfKind::Legacy(_)) {
+        let dst_path = conf.join("devices.conf");
+        let meta = std::fs::symlink_metadata(&dst_path)
+            .map_err(|e| format!("erro ao verificar devices.conf: {e}"))?;
+        if meta.file_type().is_symlink() {
+            let target = std::fs::canonicalize(&dst_path)
+                .map_err(|e| format!("erro ao resolver link de devices.conf: {e}"))?;
+            write_legacy_origin(conf, &target)?;
+            return Ok(Some(target));
+        }
+    }
+    if let Some(origin) = read_legacy_origin(conf)? {
+        return match std::fs::metadata(&origin) {
+            Ok(_) => Ok(Some(origin)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                remove_legacy_origin(conf);
+                Ok(None)
+            }
+            Err(_) => Ok(Some(origin)),
+        };
+    }
+    if matches!(kind, ConfKind::Legacy(_)) && cwd_legacy.is_file() {
+        let leg = std::fs::canonicalize(cwd_legacy).unwrap_or_else(|_| cwd_legacy.to_path_buf());
+        let dst_path = conf.join("devices.conf");
+        let dst = std::fs::canonicalize(&dst_path).unwrap_or_else(|_| dst_path.clone());
+        if leg != dst
+            && let (Ok(leg_bytes), Ok(dst_bytes)) = (std::fs::read(&leg), std::fs::read(&dst_path))
+            && leg_bytes == dst_bytes
+        {
+            return Ok(Some(leg));
+        }
+    }
+    Ok(None)
+}
+
+fn take_legacy_notice(s: &mut S) -> Option<PathBuf> {
+    let path = s.legacy_plain_path.take()?;
+    match std::fs::metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            remove_legacy_origin(&s.conf);
+            None
+        }
+        _ => Some(path),
+    }
+}
+
+fn check_rename_titles_migration(
+    conf: &Path,
+    cache_old: &Path,
+    old_dev: &Device,
+    cand: &[Device],
+) -> Result<(), String> {
+    if cand.iter().any(|r| is_same_titles_target(conf, r, old_dev)) {
+        return Ok(());
+    }
+    let conf_old_path = rtsp::titles_path(conf, old_dev);
+    match std::fs::symlink_metadata(&conf_old_path) {
+        Ok(m) if m.is_file() || m.file_type().is_symlink() => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("erro ao verificar arquivo de títulos: {e}")),
+    }
+    let marker = conf.join(TITLES_MIGRATED_MARKER);
+    match std::fs::symlink_metadata(&marker) {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("erro ao verificar migração de títulos: {e}")),
+    }
+    let Some(fname) = conf_old_path.file_name() else {
+        return Ok(());
+    };
+    let partial_path = conf.join(format!("{TITLES_MIGRATED_MARKER}.parcial"));
+    let done = read_partial_migrated(&partial_path)?;
+    if done.contains(&encode_partial_name(fname)) {
+        return Ok(());
+    }
+    let cache_old_path = cache_old.join(fname);
+    match std::fs::symlink_metadata(&cache_old_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) | Err(_) => Err(format!(
+            "Não é possível renomear antes de concluir a migração de títulos em {}. Corrija o acesso à pasta antiga (ou remova-a) e reabra o programa.",
+            cache_old.display()
+        )),
+    }
+}
+
+struct PartialTitlesGuard {
+    partial_path: PathBuf,
+    prev_existed: bool,
+    prev_done: std::collections::BTreeSet<String>,
+}
+
+fn record_dropped_titles_for_migration(
+    conf: &Path,
+    dropped: &[&Device],
+    remaining: &[Device],
+) -> Result<Option<PartialTitlesGuard>, String> {
+    let marker = conf.join(TITLES_MIGRATED_MARKER);
+    match std::fs::symlink_metadata(&marker) {
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("erro ao verificar migração de títulos: {e}")),
+    }
+    let mut keys = Vec::new();
+    for d in dropped {
+        if remaining.iter().any(|r| is_same_titles_target(conf, r, d)) {
+            continue;
+        }
+        let path = rtsp::titles_path(conf, d);
+        if let Some(fname) = path.file_name() {
+            keys.push(encode_partial_name(fname));
+        }
+    }
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let partial_path = conf.join(format!("{TITLES_MIGRATED_MARKER}.parcial"));
+    let prev_existed = match std::fs::symlink_metadata(&partial_path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("erro ao verificar progresso da migração: {e}")),
+    };
+    let prev_done = read_partial_migrated(&partial_path)?;
+    let mut next_done = prev_done.clone();
+    let mut changed = false;
+    for k in keys {
+        if next_done.insert(k) {
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    write_partial_migrated(conf, &partial_path, &next_done)?;
+    Ok(Some(PartialTitlesGuard {
+        partial_path,
+        prev_existed,
+        prev_done,
+    }))
+}
+
+fn rollback_dropped_titles(conf: &Path, guard: PartialTitlesGuard) -> Result<(), String> {
+    if guard.prev_existed {
+        write_partial_migrated(conf, &guard.partial_path, &guard.prev_done)
+    } else {
+        match std::fs::remove_file(&guard.partial_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("erro ao remover progresso da migração: {e}")),
         }
     }
 }
 
+pub(crate) fn migrate_from(conf: &Path, legacy_src: &Path, cache_old: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    if let Some(old) = cache_old {
+        migrate_titles(conf, old)?;
+    }
+    let dst = conf.join("devices.conf");
+    let mut migrated_legacy = None;
+    if !ensure_not_dangling_or_dir(&dst, "devices.conf")?
+        && ensure_not_dangling_or_dir(legacy_src, "cadastro legado")?
+    {
+        let bytes = std::fs::read(legacy_src)
+            .map_err(|e| format!("erro ao ler origem da migração: {e}"))?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
+            format!(
+                "cadastro legado ({}) não está em UTF-8. Converta o arquivo para UTF-8 (por exemplo, salvando em UTF-8 no editor de texto ou usando iconv) e tente novamente.",
+                legacy_src.display()
+            )
+        })?;
+        if !matches!(classify_conf(Some(text.to_string())), Ok(ConfKind::Encrypted(_))) {
+            let origin = std::fs::canonicalize(legacy_src).unwrap_or_else(|_| legacy_src.to_path_buf());
+            write_legacy_origin(conf, &origin)?;
+            match copy_exclusive_bytes_no_replace_with(&bytes, &dst, conf, |a, b| std::fs::hard_link(a, b)) {
+                Ok(true) => {
+                    migrated_legacy = Some(origin);
+                }
+                Ok(false) => {
+                    remove_legacy_origin(conf);
+                }
+                Err(e) => {
+                    remove_legacy_origin(conf);
+                    return Err(e);
+                }
+            }
+        } else {
+            copy_exclusive_bytes_no_replace_with(&bytes, &dst, conf, |a, b| std::fs::hard_link(a, b))?;
+        }
+    }
+    Ok(migrated_legacy)
+}
+
+fn legacy_titles_cache_dir() -> Option<PathBuf> {
+    dirs::cache_dir().map(|c| c.join("cameras"))
+}
+
 // Migra devices.conf antigo (pasta atual) e .titles (~/.cache/cameras), sem sobrescrever.
-pub(crate) fn migrate(conf: &Path) -> Result<(), String> {
-    let old = dirs::cache_dir().map(|c| c.join("cameras"));
+pub(crate) fn migrate(conf: &Path) -> Result<Option<PathBuf>, String> {
+    let old = legacy_titles_cache_dir();
     migrate_from(conf, Path::new("devices.conf"), old.as_deref())
 }
 
@@ -404,6 +971,48 @@ pub(crate) fn save(conf: &Path, ds: &[Device], pw: &str) -> Result<(), String> {
     save_write_raw(conf, ds, pw)
 }
 
+fn is_before_import_backup_name(name: &str) -> bool {
+    name.strip_prefix(BEFORE_IMPORT_PREFIX)
+        .and_then(|s| s.strip_suffix(BEFORE_IMPORT_SUFFIX))
+        .is_some_and(|hex| {
+            hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+fn list_before_import_backups(conf: &Path) -> Vec<(PathBuf, std::time::SystemTime, String)> {
+    let Ok(entries) = std::fs::read_dir(conf) else { return Vec::new() };
+    let mut out = Vec::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
+        if !is_before_import_backup_name(&name) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        out.push((p, mtime, name));
+    }
+    out
+}
+
+fn prune_before_import_backups(conf: &Path, keep: usize, protect: Option<&Path>) {
+    let mut items = list_before_import_backups(conf);
+    if items.len() <= keep {
+        return;
+    }
+    items.sort_by(|a, b| {
+        let pa = protect.is_some_and(|p| p == a.0);
+        let pb = protect.is_some_and(|p| p == b.0);
+        pb.cmp(&pa).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2))
+    });
+    for (p, _, _) in items.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 fn save_backup_copy(s: &S) -> Result<PathBuf, String> {
     let raw = read_conf(&s.conf)?.ok_or("Cadastro atual ausente")?;
     let copia = if s.legacy_unencrypted {
@@ -412,12 +1021,12 @@ fn save_backup_copy(s: &S) -> Result<PathBuf, String> {
         }
         crypto::encrypt(&raw, &s.pw)?
     } else {
-        if model::parse(&crypto::decrypt(&raw, &s.pw)?)? != s.devices {
+        if model::parse(&crypto::decrypt(&raw, &s.pw).map_err(|e| e.to_string())?)? != s.devices {
             return Err("O cadastro mudou desde a abertura".into());
         }
         raw
     };
-    write_exclusive_file(&s.conf, "devices.conf.before-import-", ".bak", copia.as_bytes())
+    write_exclusive_file(&s.conf, BEFORE_IMPORT_PREFIX, BEFORE_IMPORT_SUFFIX, copia.as_bytes())
 }
 
 pub(crate) fn is_protected_conf_path(conf: &Path, dest: &Path) -> bool {
@@ -482,7 +1091,7 @@ pub(crate) fn export_backup(conf: &Path, ds: &[Device], pw: &str, dest: &Path) -
 
 fn is_shown(d: &Device, filter: &str) -> bool {
     let f = filter.to_lowercase();
-    f.is_empty() || d.name.to_lowercase().contains(&f) || d.ip.contains(&f)
+    f.is_empty() || d.name.to_lowercase().contains(&f) || d.ip.to_lowercase().contains(&f)
 }
 
 fn rebuild(ui: &MainWindow, s: &S) {
@@ -525,26 +1134,87 @@ fn view_rows(s: &S, d: &Device) -> Vec<ChRow> {
 }
 
 // Sonda canais em lotes paralelos; `on(canal, online)` é chamado após cada lote se não cancelado.
-fn probe_all(d: &Device, main: bool, stop: &AtomicBool, mut on: impl FnMut(u32, bool)) {
+fn probe_all_with(
+    d: &Device,
+    should_stop: impl Fn() -> bool,
+    probe_fn: impl Fn(u32) -> bool + Sync,
+    mut on: impl FnMut(u32, bool),
+) -> bool {
     let chs: Vec<u32> = (1..=channels(d)).collect();
     for chunk in chs.chunks(8) {
-        if stop.load(SeqCst) { return; }
+        if should_stop() { return false; }
         let res: Vec<(u32, bool)> = std::thread::scope(|sc| {
-            let hs: Vec<_> = chunk.iter().map(|&c| sc.spawn(move || (c, rtsp::probe(&rtsp::live_url(d, c, main), 3)))).collect();
+            let pf = &probe_fn;
+            let hs: Vec<_> = chunk.iter().map(|&c| sc.spawn(move || (c, pf(c)))).collect();
             hs.into_iter().filter_map(|h| h.join().ok()).collect()
         });
-        if stop.load(SeqCst) { return; }
+        if should_stop() { return false; }
         for (c, ok) in res {
-            if stop.load(SeqCst) { return; }
+            if should_stop() { return false; }
             on(c, ok);
         }
     }
+    true
+}
+
+fn probe_all_until(
+    d: &Device,
+    main: bool,
+    should_stop: impl Fn() -> bool + Sync,
+    on: impl FnMut(u32, bool),
+) -> bool {
+    probe_all_with(d, &should_stop, |c| rtsp::probe_until(&rtsp::live_url(d, c, main), 3, &should_stop), on)
+}
+
+fn probe_all(d: &Device, main: bool, stop: &AtomicBool, on: impl FnMut(u32, bool)) {
+    let _ = probe_all_until(d, main, || stop.load(SeqCst), on);
+}
+
+fn monitor_paused(s: &S) -> bool {
+    s.video_open || s.ext_video_open > 0
+}
+
+struct ExtVideoGuard {
+    sh: Sh,
+}
+
+impl ExtVideoGuard {
+    fn acquire(sh: &Sh) -> Self {
+        {
+            let mut s = sh.lock().unwrap_or_else(|e| e.into_inner());
+            s.ext_video_open += 1;
+        }
+        notify_monitor();
+        Self { sh: sh.clone() }
+    }
+}
+
+impl Drop for ExtVideoGuard {
+    fn drop(&mut self) {
+        {
+            let mut s = self.sh.lock().unwrap_or_else(|e| e.into_inner());
+            s.ext_video_open = s.ext_video_open.saturating_sub(1);
+        }
+        notify_monitor();
+    }
+}
+
+fn reachable_addrs(addrs: impl IntoIterator<Item = std::net::SocketAddr>, timeout: Duration) -> bool {
+    addrs.into_iter().any(|a| TcpStream::connect_timeout(&a, timeout).is_ok())
 }
 
 fn reachable(d: &Device) -> bool {
-    format!("{}:{}", d.ip, d.port).to_socket_addrs().ok()
-        .and_then(|mut a| a.next())
-        .map(|a| TcpStream::connect_timeout(&a, Duration::from_secs(2)).is_ok()).unwrap_or(false)
+    let Ok(addrs) = format!("{}:{}", d.ip, d.port).to_socket_addrs() else { return false };
+    reachable_addrs(addrs, Duration::from_secs(2))
+}
+
+fn monitor_cv() -> &'static Condvar {
+    static CV: std::sync::OnceLock<Condvar> = std::sync::OnceLock::new();
+    CV.get_or_init(Condvar::new)
+}
+
+fn notify_monitor() {
+    monitor_cv().notify_all();
 }
 
 fn capture_thumbs_with(
@@ -556,6 +1226,10 @@ fn capture_thumbs_with(
 ) {
     let (devs, rev) = {
         let mut s = sh.lock().unwrap();
+        if s.closing {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
         s.need_thumbs = false;
         if let Some(old) = s.thumbs_dir.replace(dir.clone()) {
             let _ = std::fs::remove_dir_all(old);
@@ -567,8 +1241,11 @@ fn capture_thumbs_with(
         return;
     }
     for (i, d) in devs.iter().enumerate() {
-        if sh.lock().unwrap().rev != rev {
-            return;
+        {
+            let s = sh.lock().unwrap();
+            if s.closing || s.rev != rev {
+                return;
+            }
         }
         if !reach_fn(d) {
             continue;
@@ -579,7 +1256,7 @@ fn capture_thumbs_with(
         }
         {
             let mut s = sh.lock().unwrap();
-            if s.rev != rev {
+            if s.closing || s.rev != rev {
                 let _ = std::fs::remove_file(&p);
                 return;
             }
@@ -593,13 +1270,15 @@ fn capture_thumbs_with(
 
 fn start_thumbs(w: Weak<MainWindow>, sh: Sh) {
     std::thread::spawn(move || {
+        if sh.lock().unwrap().closing { return; }
         let Ok(dir) = rtsp::private_dir() else { return };
+        let sh_snap = sh.clone();
         let sh2 = sh.clone();
         capture_thumbs_with(
             &sh,
             dir,
             reachable,
-            |d, p| rtsp::snapshot(&rtsp::live_url(d, 1, false), p),
+            move |d, p| rtsp::snapshot_until(&rtsp::live_url(d, 1, false), p, || sh_snap.lock().unwrap().closing),
             move || {
                 let st = sh2.clone();
                 w.upgrade_in_event_loop(move |ui| rebuild(&ui, &st.lock().unwrap())).is_ok()
@@ -611,39 +1290,75 @@ fn start_thumbs(w: Weak<MainWindow>, sh: Sh) {
 fn start_monitor(w: Weak<MainWindow>, sh: Sh) {
     std::thread::spawn(move || loop {
         let (devs, rev) = {
-            let s = sh.lock().unwrap();
+            let mut s = sh.lock().unwrap();
+            while !s.closing && monitor_paused(&s) {
+                s = monitor_cv().wait(s).unwrap();
+            }
+            if s.closing { return; }
             (s.devices.clone(), s.rev)
         };
+        let mut interrupted = false;
         if !has_conflicts(&devs) {
             for d in &devs {
-                if sh.lock().unwrap().rev != rev { break; }
+                {
+                    let s = sh.lock().unwrap();
+                    if s.closing { return; }
+                    if s.rev != rev || monitor_paused(&s) { interrupted = true; break; }
+                }
                 let r = if channels(d) > model::MAX_CANAIS {
                     ("LIMITE >256".to_string(), 1)
                 } else if !reachable(d) {
                     ("OFFLINE".to_string(), 0)
-                } else if d.typ == "cam" {
-                    ("1 / 1".to_string(), 2)
                 } else {
                     let mut n = 0;
-                    let stop = AtomicBool::new(false);
-                    probe_all(d, false, &stop, |_, ok| if ok { n += 1 });
-                    (format!("{n} / {}", d.max), if n == d.max { 2 } else { 1 })
+                    let completed = probe_all_until(
+                        d,
+                        false,
+                        || {
+                            let s = sh.lock().unwrap();
+                            s.closing || s.rev != rev || monitor_paused(&s)
+                        },
+                        |_, ok| if ok { n += 1 },
+                    );
+                    if !completed {
+                        interrupted = true;
+                        break;
+                    }
+                    let total = channels(d);
+                    (format!("{n} / {total}"), if n == total { 2 } else { 1 })
                 };
                 let was = {
                     let mut s = sh.lock().unwrap();
-                    if s.rev != rev { break; }
+                    if s.closing { return; }
+                    if s.rev != rev || monitor_paused(&s) { interrupted = true; break; }
                     s.status.insert(d.name.clone(), r.clone())
                 };
                 if r.0 == "OFFLINE" && was.is_some_and(|(s, _)| s != "OFFLINE") {
                     let m = format!("{} ficou OFFLINE", d.name);
                     toast(&w, m.clone());
-                    let _ = std::process::Command::new("notify-send").args(["-a", "SKALD SUITE CAM", "-u", "critical", "Câmera offline", &m]).spawn();
+                    // L2: espera o notify-send em thread curta (não deixa zumbi); só no Linux (W5)
+                    #[cfg(unix)]
+                    {
+                        let _ = std::thread::spawn(move || {
+                            let _ = proc::cmd("notify-send").args(["-a", "SKALD SUITE CAM", "-u", "critical", "Câmera offline", &m]).status();
+                        });
+                    }
                 }
                 let st = sh.clone();
                 if w.upgrade_in_event_loop(move |ui| rebuild(&ui, &st.lock().unwrap())).is_err() { return; }
             }
         }
-        std::thread::sleep(Duration::from_secs(15));
+        if !interrupted {
+            let mut s = sh.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !s.closing && s.rev == rev && !monitor_paused(&s) {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
+                let (guard, res) = monitor_cv().wait_timeout(s, rem).unwrap();
+                s = guard;
+                if res.timed_out() { break; }
+            }
+            if s.closing { return; }
+        }
     });
 }
 
@@ -697,8 +1412,8 @@ fn classify_conf(raw: Option<String>) -> Result<ConfKind, String> {
 fn complete_login(s: &mut S, ck: &ConfKind, a: &str, b: &str) -> Result<Option<String>, String> {
     let (devices, legacy_kept) = match ck {
         ConfKind::Absent => {
-            if a.chars().count() < 4 {
-                return Err("Mínimo 4 caracteres".into());
+            if a.chars().count() < MIN_PASS_LEN {
+                return Err("Mínimo 8 caracteres".into());
             }
             if a != b {
                 return Err("As senhas não conferem".into());
@@ -707,8 +1422,8 @@ fn complete_login(s: &mut S, ck: &ConfKind, a: &str, b: &str) -> Result<Option<S
             (Vec::new(), false)
         }
         ConfKind::Legacy(devs) => {
-            if a.chars().count() < 4 {
-                return Err("Mínimo 4 caracteres".into());
+            if a.chars().count() < MIN_PASS_LEN {
+                return Err("Mínimo 8 caracteres".into());
             }
             if a != b {
                 return Err("As senhas não conferem".into());
@@ -731,12 +1446,15 @@ fn complete_login(s: &mut S, ck: &ConfKind, a: &str, b: &str) -> Result<Option<S
                     let devs = model::parse(&t).map_err(|e| format!("Erro no cadastro: {e}"))?;
                     (devs, false)
                 }
-                Err(_) => {
+                Err(crypto::DecryptError::Format | crypto::DecryptError::Utf8) => {
+                    return Err("Cadastro corrompido ou formato inválido".into());
+                }
+                Err(crypto::DecryptError::Auth) => {
                     let n = FAILS.fetch_add(1, SeqCst) + 1;
                     if n >= 5 {
                         LOCK_UNTIL.store(now_s() + 30 * (n as u64 - 4), SeqCst);
                     }
-                    return Err("Senha incorreta".into());
+                    return Err("Senha incorreta ou arquivo alterado".into());
                 }
             }
         }
@@ -749,43 +1467,198 @@ fn complete_login(s: &mut S, ck: &ConfKind, a: &str, b: &str) -> Result<Option<S
     Ok(conflict_msg)
 }
 
-fn apply_save_form(s: &mut S, d: Device) -> Result<(), String> {
+fn is_same_titles_target(conf: &Path, old_dev: &Device, new_dev: &Device) -> bool {
+    if same_titles_path(old_dev, new_dev) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let same_id = |a: std::io::Result<std::fs::Metadata>, b: std::io::Result<std::fs::Metadata>| {
+            matches!((a, b), (Ok(mo), Ok(mn)) if mo.dev() == mn.dev() && mo.ino() == mn.ino())
+        };
+        let old_path = rtsp::titles_path(conf, old_dev);
+        let new_path = rtsp::titles_path(conf, new_dev);
+        if same_id(std::fs::symlink_metadata(&old_path), std::fs::symlink_metadata(&new_path))
+            || same_id(std::fs::metadata(&old_path), std::fs::metadata(&new_path))
+        {
+            return true;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = conf;
+    false
+}
+
+fn save_channel_title(s: &S, idx: usize, ch: u32, title: &str) -> Result<(), String> {
+    let Some(d) = s.devices.get(idx) else { return Ok(()) };
+    ensure_device_usable(s, idx)?;
+    if let Some(other) = s
+        .devices
+        .iter()
+        .enumerate()
+        .find_map(|(j, o)| (j != idx && is_same_titles_target(&s.conf, o, d)).then_some(o))
+    {
+        return Err(format!(
+            "Os títulos são compartilhados com \"{}\"; é preciso renomear um dos dispositivos",
+            other.name
+        ));
+    }
+    rtsp::save_title(&s.conf, d, ch, title).map_err(|e| format!("Erro ao salvar título: {e}"))
+}
+
+fn prepare_titles_for_rename(
+    conf: &Path,
+    old_dev: &Device,
+    idx: usize,
+    cand: &[Device],
+    rename_fn: &impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let new_dev = &cand[idx];
+    if is_same_titles_target(conf, old_dev, new_dev) {
+        return Ok(None);
+    }
+    let new_shared = cand.iter().enumerate().any(|(j, d)| j != idx && same_titles_path(d, new_dev));
+    if new_shared {
+        return Ok(None);
+    }
+    let new_path = rtsp::titles_path(conf, new_dev);
+    match std::fs::symlink_metadata(&new_path) {
+        Ok(_) => {
+            return Err(format!(
+                "Já existe um arquivo de títulos para este nome ({}). Remova ou renomeie o arquivo antes de renomear o dispositivo.",
+                new_path.file_name().unwrap_or_default().to_string_lossy()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("erro ao verificar arquivo de títulos: {e}")),
+    }
+    let old_shared = cand.iter().enumerate().any(|(j, d)| j != idx && is_same_titles_target(conf, d, old_dev));
+    if old_shared {
+        return Ok(None);
+    }
+    let old_path = rtsp::titles_path(conf, old_dev);
+    match std::fs::symlink_metadata(&old_path) {
+        Ok(m) if m.is_file() || m.file_type().is_symlink() => {
+            rename_fn(&old_path, &new_path)
+                .map_err(|e| format!("erro ao mover arquivo de títulos: {e}"))?;
+            Ok(Some((old_path, new_path)))
+        }
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("erro ao verificar arquivo de títulos: {e}")),
+    }
+}
+
+fn remove_titles_after_delete(conf: &Path, target: &Device, remaining: &[Device]) {
+    if remaining.iter().any(|d| is_same_titles_target(conf, d, target)) {
+        return;
+    }
+    let old_path = rtsp::titles_path(conf, target);
+    if std::fs::symlink_metadata(&old_path).is_ok_and(|m| m.is_file() || m.file_type().is_symlink()) {
+        let _ = std::fs::remove_file(&old_path);
+    }
+}
+
+fn apply_save_form_with(
+    s: &mut S,
+    d: Device,
+    rename_fn: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     model::validate(&d)?;
     let mut cand = s.devices.clone();
-    let target_idx = match s.editing {
+    let (target_idx, old_dev) = match s.editing {
         Some(i) if i < cand.len() => {
+            let old = cand[i].clone();
             cand[i] = d;
-            Some(i)
+            (Some(i), Some(old))
         }
-        _ => {
+        Some(_) => {
+            return Err("dispositivo em edição não existe mais".into());
+        }
+        None => {
             cand.push(d);
-            None
+            (None, None)
         }
     };
     let old_c = conflict_indices(&s.devices);
-    if old_c.is_empty() {
+    let new_c = if old_c.is_empty() {
         check_names(&cand)?;
-        save(&s.conf, &cand, &s.pw)?;
+        std::collections::BTreeSet::new()
     } else {
         let Some(idx) = target_idx else {
             return Err("Resolva os conflitos existentes antes de adicionar novo dispositivo".into());
         };
-        let new_c = conflict_indices(&cand);
-        if new_c.contains(&idx) {
+        let nc = conflict_indices(&cand);
+        if nc.contains(&idx) {
             return Err("Este nome ou arquivo de títulos ainda conflita com outro dispositivo".into());
         }
-        if new_c.len() >= old_c.len() {
+        if nc.len() >= old_c.len() {
             return Err("A edição não reduziu os conflitos existentes".into());
         }
-        if s.legacy_unencrypted {
-            let _ = save_backup_copy(s)?;
+        nc
+    };
+    if let (Some(old_d), Some(cache_old)) = (old_dev.as_ref(), s.legacy_titles_cache.as_deref()) {
+        check_rename_titles_migration(&s.conf, cache_old, old_d, &cand)?;
+    }
+    let partial_guard = if let Some(old_d) = old_dev.as_ref() {
+        record_dropped_titles_for_migration(&s.conf, &[old_d], &cand)?
+    } else {
+        None
+    };
+    let moved_titles = if let (Some(idx), Some(old_d)) = (target_idx, old_dev.as_ref()) {
+        match prepare_titles_for_rename(&s.conf, old_d, idx, &cand, &rename_fn) {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(g) = partial_guard
+                    && let Err(re) = rollback_dropped_titles(&s.conf, g)
+                {
+                    return Err(format!("{e}; também falhou ao desfazer registro de migração: {re}"));
+                }
+                return Err(e);
+            }
         }
-        if new_c.is_empty() {
+    } else {
+        None
+    };
+    let save_res: Result<Option<PathBuf>, String> = (|| {
+        let mut bak_created = None;
+        if old_c.is_empty() {
             save(&s.conf, &cand, &s.pw)?;
         } else {
-            save_write_raw(&s.conf, &cand, &s.pw)?;
+            if s.legacy_unencrypted {
+                bak_created = Some(save_backup_copy(s)?);
+            }
+            if new_c.is_empty() {
+                save(&s.conf, &cand, &s.pw)?;
+            } else {
+                save_write_raw(&s.conf, &cand, &s.pw)?;
+            }
         }
+        Ok(bak_created)
+    })();
+    let bak_created = match save_res {
+        Ok(bak) => bak,
+        Err(e) => {
+            let mut err = e;
+            if let Some((old_p, new_p)) = moved_titles
+                && let Err(re) = rename_fn(&new_p, &old_p)
+            {
+                err = format!("{err}; também falhou ao restaurar arquivo de títulos: {re}");
+            }
+            if let Some(g) = partial_guard
+                && let Err(re) = rollback_dropped_titles(&s.conf, g)
+            {
+                err = format!("{err}; também falhou ao desfazer registro de migração: {re}");
+            }
+            return Err(err);
+        }
+    };
+    if !old_c.is_empty() {
         s.legacy_unencrypted = false;
+    }
+    if let Some(bak) = bak_created {
+        prune_before_import_backups(&s.conf, 3, Some(&bak));
     }
     s.devices = cand;
     s.editing = None;
@@ -793,7 +1666,12 @@ fn apply_save_form(s: &mut S, d: Device) -> Result<(), String> {
     s.status.clear();
     s.thumbs.clear();
     s.need_thumbs = !has_conflicts(&s.devices);
+    notify_monitor();
     Ok(())
+}
+
+fn apply_save_form(s: &mut S, d: Device) -> Result<(), String> {
+    apply_save_form_with(s, d, |a, b| std::fs::rename(a, b))
 }
 
 fn request_delete_target(s: &mut S, sel: i32, filter: &str) -> Result<(usize, Device), &'static str> {
@@ -819,32 +1697,60 @@ fn confirm_delete(s: &mut S, filter: &str) -> Result<Device, String> {
     let old_c = conflict_indices(&s.devices);
     if old_c.is_empty() {
         check_names(&cand)?;
-        save(&s.conf, &cand, &s.pw)?;
     } else if !old_c.contains(&idx) && has_conflicts(&cand) {
         return Err("Resolva ou exclua primeiro um dispositivo em conflito".into());
-    } else {
-        if s.legacy_unencrypted {
-            let _ = save_backup_copy(s)?;
-        }
-        if !has_conflicts(&cand) {
+    }
+    let partial_guard = record_dropped_titles_for_migration(&s.conf, &[&target], &cand)?;
+    let save_res: Result<Option<PathBuf>, String> = (|| {
+        let mut bak_created = None;
+        if old_c.is_empty() {
             save(&s.conf, &cand, &s.pw)?;
         } else {
-            save_write_raw(&s.conf, &cand, &s.pw)?;
+            if s.legacy_unencrypted {
+                bak_created = Some(save_backup_copy(s)?);
+            }
+            if !has_conflicts(&cand) {
+                save(&s.conf, &cand, &s.pw)?;
+            } else {
+                save_write_raw(&s.conf, &cand, &s.pw)?;
+            }
         }
+        Ok(bak_created)
+    })();
+    let bak_created = match save_res {
+        Ok(bak) => bak,
+        Err(e) => {
+            if let Some(g) = partial_guard
+                && let Err(re) = rollback_dropped_titles(&s.conf, g)
+            {
+                return Err(format!("{e}; também falhou ao desfazer registro de migração: {re}"));
+            }
+            return Err(e);
+        }
+    };
+    if !old_c.is_empty() {
         s.legacy_unencrypted = false;
     }
+    if let Some(bak) = bak_created {
+        prune_before_import_backups(&s.conf, 3, Some(&bak));
+    }
+    remove_titles_after_delete(&s.conf, &target, &cand);
     s.devices = cand;
     s.pending_delete = None;
     s.rev = s.rev.wrapping_add(1);
     s.status.remove(&target.name);
     s.thumbs.clear();
     s.need_thumbs = !has_conflicts(&s.devices);
+    notify_monitor();
     Ok(target)
 }
 
-fn apply_new_pass(s: &mut S, a: &str, b: &str) -> Result<(), String> {
-    if a.chars().count() < 4 {
-        return Err("Mínimo 4 caracteres".into());
+fn apply_new_pass(s: &mut S, cur: &str, a: &str, b: &str) -> Result<(), String> {
+    if cur != s.pw {
+        return Err("Senha atual incorreta".into());
+    }
+    if a.chars().count() < MIN_PASS_LEN {
+        return Err("Mínimo 8 caracteres".into());
     }
     if a != b {
         return Err("As senhas não conferem".into());
@@ -858,9 +1764,13 @@ fn apply_new_pass(s: &mut S, a: &str, b: &str) -> Result<(), String> {
 }
 
 fn prepare_import_from_path(s: &mut S, p: &Path, pw: &str) -> Result<(usize, usize), String> {
-    let txt = std::fs::read_to_string(p)
-        .map_err(|_| "Senha do backup incorreta".to_string())
-        .and_then(|t| crypto::decrypt(t.trim(), pw).map_err(|_| "Senha do backup incorreta".to_string()))?;
+    let raw = std::fs::read_to_string(p).map_err(|e| format!("Erro ao ler backup: {e}"))?;
+    let txt = crypto::decrypt(raw.trim(), pw).map_err(|e| match e {
+        crypto::DecryptError::Format | crypto::DecryptError::Utf8 => {
+            "Cadastro corrompido ou formato inválido".to_string()
+        }
+        crypto::DecryptError::Auth => "Senha incorreta ou arquivo alterado".to_string(),
+    })?;
     let cand = model::parse(&txt).map_err(|e| format!("Backup inválido: {e}"))?;
     for (i, d) in cand.iter().enumerate() {
         model::validate(d).map_err(|e| format!("Backup inválido (item {}): {e}", i + 1))?;
@@ -879,8 +1789,25 @@ fn commit_import(s: &mut S) -> Result<PathBuf, String> {
     let Some(cand) = s.pending_import.clone() else {
         return Err("nenhuma importação pendente".into());
     };
-    let bak_path = save_backup_copy(s).map_err(|e| format!("Falha ao preservar cópia atual: {e}"))?;
-    save(&s.conf, &cand, &s.pw).map_err(|e| format!("Erro ao salvar importação: {e}"))?;
+    let dropped: Vec<&Device> = s.devices.iter().collect();
+    let partial_guard = record_dropped_titles_for_migration(&s.conf, &dropped, &cand)?;
+    let res: Result<PathBuf, String> = (|| {
+        let bak_path = save_backup_copy(s).map_err(|e| format!("Falha ao preservar cópia atual: {e}"))?;
+        save(&s.conf, &cand, &s.pw).map_err(|e| format!("Erro ao salvar importação: {e}"))?;
+        Ok(bak_path)
+    })();
+    let bak_path = match res {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(g) = partial_guard
+                && let Err(re) = rollback_dropped_titles(&s.conf, g)
+            {
+                return Err(format!("{e}; também falhou ao desfazer registro de migração: {re}"));
+            }
+            return Err(e);
+        }
+    };
+    prune_before_import_backups(&s.conf, 3, Some(&bak_path));
     s.devices = cand;
     s.pending_import = None;
     s.import_path = None;
@@ -889,6 +1816,7 @@ fn commit_import(s: &mut S) -> Result<PathBuf, String> {
     s.status.clear();
     s.thumbs.clear();
     s.need_thumbs = true;
+    notify_monitor();
     Ok(bak_path)
 }
 
@@ -921,6 +1849,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let mut initial_err = String::new();
     let mut lock_file = None;
     let mut conf_kind = ConfKind::Absent;
+    let mut legacy_plain_path = None;
     let mut blocked = false;
 
     if let Err(e) = std::fs::create_dir_all(&conf) {
@@ -934,15 +1863,27 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             Ok(f) => {
                 lock_file = Some(f);
-                if let Err(e) = migrate(&conf) {
-                    blocked = true;
-                    initial_err = e;
-                } else {
-                    match read_conf(&conf).and_then(classify_conf) {
-                        Ok(k) => conf_kind = k,
-                        Err(e) => {
-                            blocked = true;
-                            initial_err = format!("Cadastro bloqueado por erro: {e}");
+                match migrate(&conf) {
+                    Err(e) => {
+                        blocked = true;
+                        initial_err = e;
+                    }
+                    Ok(_) => {
+                        match read_conf(&conf).and_then(classify_conf) {
+                            Ok(k) => match resolve_legacy_plain_path(&conf, &k, Path::new("devices.conf")) {
+                                Ok(leg) => {
+                                    legacy_plain_path = leg;
+                                    conf_kind = k;
+                                }
+                                Err(e) => {
+                                    blocked = true;
+                                    initial_err = format!("Cadastro bloqueado por erro: {e}");
+                                }
+                            },
+                            Err(e) => {
+                                blocked = true;
+                                initial_err = format!("Cadastro bloqueado por erro: {e}");
+                            }
                         }
                     }
                 }
@@ -958,7 +1899,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let sh: Sh = Arc::new(Mutex::new(S {
         conf: conf.clone(),
+        legacy_titles_cache: legacy_titles_cache_dir(),
         blocked,
+        legacy_plain_path,
         _lock: lock_file,
         ..Default::default()
     }));
@@ -984,12 +1927,20 @@ fn main() -> Result<(), slint::PlatformError> {
             let (a, b) = (a.to_string(), b.to_string());
             let mut ck = conf_kind.lock().unwrap();
             let Some(kind) = ck.as_ref() else { return };
-            let conflict_msg = {
+            let (conflict_msg, legacy_notice) = {
                 let mut s = sh.lock().unwrap();
                 match complete_login(&mut s, kind, &a, &b) {
                     Ok(msg) => {
                         rebuild(&ui, &s);
-                        msg
+                        let notice = if msg.is_none()
+                            && matches!(kind, ConfKind::Legacy(_) | ConfKind::Encrypted(_))
+                            && !s.legacy_unencrypted
+                        {
+                            take_legacy_notice(&mut s).map(|p| (s.conf.clone(), p))
+                        } else {
+                            None
+                        };
+                        (msg, notice)
                     }
                     Err(e) => {
                         ui.set_login_err(e.into());
@@ -1003,6 +1954,9 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(msg) = conflict_msg {
                 toast(&w, format!("Conflito no cadastro ({msg}). Edite ou exclua para resolver."));
             } else {
+                if let Some((conf, p)) = legacy_notice {
+                    show_legacy_notice(&w, conf, format!("Cadastro cifrado salvo. O legado em texto puro continua em: {}", p.display()));
+                }
                 ensure_workers_running(&w, &sh);
             }
         });
@@ -1036,16 +1990,22 @@ fn main() -> Result<(), slint::PlatformError> {
         let ip = ui.get_f_ip().trim().to_string();
         let (Some(max), Some(port)) = (max, port) else { toast(&w, "Canais/porta inválidos"); return };
         let d = Device { name, typ, ip, user: ui.get_f_user().to_string(), pass: ui.get_f_pass().to_string(), max, port, brand };
-        {
+        let legacy_notice = {
             let mut s = sh.lock().unwrap();
+            let was_legacy = s.legacy_unencrypted;
             if let Err(e) = apply_save_form(&mut s, d) {
                 toast(&w, if e.starts_with("Erro ao ") { e } else { format!("Erro ao salvar: {e}") });
                 return;
             }
             rebuild(&ui, &s);
-        }
+            if was_legacy && !s.legacy_unencrypted { take_legacy_notice(&mut s).map(|p| (s.conf.clone(), p)) } else { None }
+        };
         ui.set_modal("".into());
-        toast(&w, "Dispositivo salvo");
+        if let Some((conf, p)) = legacy_notice {
+            show_legacy_notice(&w, conf, format!("Dispositivo salvo. O legado em texto puro continua em: {}", p.display()));
+        } else {
+            toast(&w, "Dispositivo salvo");
+        }
         ensure_workers_running(&w, &sh);
     });
     cb!(on_request_delete, |ui, sh, w| {
@@ -1062,16 +2022,18 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     cb!(on_delete_ok, |ui, sh, w| {
-        {
+        let legacy_notice = {
             let mut s = sh.lock().unwrap();
             if s.pending_delete.is_none() {
                 ui.set_modal("".into());
                 return;
             }
+            let was_legacy = s.legacy_unencrypted;
             match confirm_delete(&mut s, &ui.get_filter()) {
                 Ok(_) => {
                     ui.set_sel(-1);
                     rebuild(&ui, &s);
+                    if was_legacy && !s.legacy_unencrypted { take_legacy_notice(&mut s).map(|p| (s.conf.clone(), p)) } else { None }
                 }
                 Err(e) => {
                     if s.pending_delete.is_none() {
@@ -1081,8 +2043,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     return;
                 }
             }
-        }
+        };
         ui.set_modal("".into());
+        if let Some((conf, p)) = legacy_notice {
+            show_legacy_notice(&w, conf, format!("Cadastro cifrado salvo. O legado em texto puro continua em: {}", p.display()));
+        }
         ensure_workers_running(&w, &sh);
     });
     cb!(on_filter_changed, |ui, sh, _w| { rebuild(&ui, &sh.lock().unwrap()); });
@@ -1092,6 +2057,7 @@ fn main() -> Result<(), slint::PlatformError> {
         s.pending_import = None;
         s.pending_delete = None;
         stop_and_invalidate_ptz(&mut s, &w);
+        ui.set_pr_cur("".into()); ui.set_pr_a("".into()); ui.set_pr_b("".into());
         ui.set_modal("".into());
     });
 
@@ -1114,8 +2080,22 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_modal("view".into());
     });
     cb!(on_open_web, |ui, sh, _w| {
-        if let Some(d) = dev_at(&sh.lock().unwrap(), ui.get_sel()) {
-            let _ = std::process::Command::new("xdg-open").arg(format!("http://{}", d.ip)).spawn();
+        let sel = ui.get_sel();
+        if let Some(d) = dev_at(&sh.lock().unwrap(), sel) {
+            let url = format!("http://{}", d.ip);
+            // W5: no Windows o explorer retorna código != 0 mesmo em sucesso; não tratar como erro
+            #[cfg(windows)]
+            {
+                let _ = std::thread::spawn(move || {
+                    let _ = proc::cmd("explorer").arg(url.as_str()).status();
+                });
+            }
+            #[cfg(unix)]
+            {
+                let _ = std::thread::spawn(move || {
+                    let _ = proc::cmd("xdg-open").arg(url.as_str()).status();
+                });
+            }
         }
     });
     cb!(on_live, |ui, sh, w| {
@@ -1139,7 +2119,12 @@ fn main() -> Result<(), slint::PlatformError> {
             player::set_device_name(&d.name);
             match player::play(&urls, start) {
                 Ok(()) => {
-                    sh.lock().unwrap().player_dev = d.name.clone();
+                    {
+                        let mut s = sh.lock().unwrap();
+                        s.player_dev = d.name.clone();
+                        s.video_open = true;
+                    }
+                    notify_monitor();
                     ui.set_player_title(format!("{} — carregando canal {}/{}", d.name, start + 1, urls.len()).into());
                     ui.set_modal("".into());
                     ui.set_page("player".into());
@@ -1149,7 +2134,16 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
         toast(&w, format!("Abrindo canal {} (← → troca de canal)", start + 1));
-        if let Err(e) = rtsp::play_live_list(&urls, start) { toast(&w, e); }
+        let guard = ExtVideoGuard::acquire(&sh);
+        let w_err = w.clone();
+        if let Err(e) = rtsp::play_live_list(
+            &urls,
+            start,
+            Some(Box::new(move |_| {
+                toast(&w_err, "Falha na reprodução de vídeo");
+            })),
+            Some(Box::new(move || drop(guard))),
+        ) { toast(&w, e); }
     });
     cb!(on_player_nav, |ui, sh, w, delta| {
         match player::nav(delta, None) {
@@ -1174,10 +2168,12 @@ fn main() -> Result<(), slint::PlatformError> {
             player::retry_grid_slot(idx);
         }
     });
-    cb!(on_player_close, |ui, _sh, _w| {
+    cb!(on_player_close, |ui, sh, _w| {
         player::stop(); ui.window().set_fullscreen(false);
         let grid = ui.get_page() == "grid";
         ui.set_page("main".into()); ui.set_modal(if grid { "mosaic" } else { "view" }.into());
+        sh.lock().unwrap().video_open = false;
+        notify_monitor();
     });
     cb!(on_player_info, |ui, sh, _w| {
         player::mark_info_shown();
@@ -1194,47 +2190,54 @@ fn main() -> Result<(), slint::PlatformError> {
         let Some(d) = dev_at(&s, ui.get_sel()) else { return };
         let ch = ui.get_v_sel() as u32 + 1;
         s.prompt = "rename".into();
-        ui.set_pr_title("Renomear canal".into()); ui.set_pr_label(format!("Nome do canal {ch}").into()); ui.set_pr_label2("".into());
+        ui.set_pr_title("Renomear canal".into()); ui.set_pr_label0("".into()); ui.set_pr_label(format!("Nome do canal {ch}").into()); ui.set_pr_label2("".into());
         ui.set_pr_secret(false);
+        ui.set_pr_cur("".into());
         ui.set_pr_a(rtsp::load_titles(&s.conf, &d).get(&ch).cloned().unwrap_or_default().into());
         ui.set_pr_b("".into());
         ui.set_modal("prompt".into());
     });
     cb!(on_open_pass, |ui, sh, _w| {
         sh.lock().unwrap().prompt = "newpass".into();
-        ui.set_pr_title("Alterar senha".into()); ui.set_pr_label("NOVA SENHA".into()); ui.set_pr_label2("REPITA".into());
-        ui.set_pr_secret(true); ui.set_pr_a("".into()); ui.set_pr_b("".into());
+        ui.set_pr_title("Alterar senha".into()); ui.set_pr_label0("SENHA ATUAL".into()); ui.set_pr_label("NOVA SENHA".into()); ui.set_pr_label2("REPITA".into());
+        ui.set_pr_secret(true); ui.set_pr_cur("".into()); ui.set_pr_a("".into()); ui.set_pr_b("".into());
         ui.set_modal("prompt".into());
     });
     cb!(on_prompt_ok, |ui, sh, w| {
-        let (a, b) = (ui.get_pr_a().to_string(), ui.get_pr_b().to_string());
+        let (cur, a, b) = (ui.get_pr_cur().to_string(), ui.get_pr_a().to_string(), ui.get_pr_b().to_string());
         let mut s = sh.lock().unwrap();
         match s.prompt.as_str() {
             "rename" => {
                 if let Some(idx) = usize::try_from(ui.get_sel()).ok()
                     && let Some(d) = s.devices.get(idx).cloned()
                 {
-                    if let Err(e) = ensure_device_usable(&s, idx) {
+                    if let Err(e) = save_channel_title(&s, idx, ui.get_v_sel() as u32 + 1, a.trim()) {
                         toast(&w, e);
                         return;
                     }
-                    rtsp::save_title(&s.conf, &d, ui.get_v_sel() as u32 + 1, a.trim());
                     ui.set_v_ch(ModelRc::new(VecModel::from(view_rows(&s, &d))));
                 }
                 ui.set_modal("view".into());
             }
             "newpass" => {
-                if let Err(e) = apply_new_pass(&mut s, &a, &b) {
+                if let Err(e) = apply_new_pass(&mut s, &cur, &a, &b) {
                     toast(&w, e);
                     return;
                 }
+                let has_baks = !list_before_import_backups(&s.conf).is_empty();
+                ui.set_pr_cur("".into()); ui.set_pr_a("".into()); ui.set_pr_b("".into());
                 ui.set_modal("".into());
-                toast(&w, "Senha alterada");
+                if has_baks {
+                    toast_for(&w, "Senha alterada (cópias before-import continuam com a senha anterior)", 6);
+                } else {
+                    toast(&w, "Senha alterada");
+                }
             }
             "import" => {
                 let Some(p) = s.import_path.clone() else { return };
                 match prepare_import_from_path(&mut s, &p, &a) {
                     Ok((cur_n, new_n)) => {
+                        ui.set_pr_cur("".into()); ui.set_pr_a("".into()); ui.set_pr_b("".into());
                         ui.set_im_text(format!("Substituir {cur_n} dispositivo(s) atual(is) por {new_n} do backup?").into());
                         ui.set_modal("import_confirm".into());
                     }
@@ -1245,17 +2248,19 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     cb!(on_import_ok, |ui, sh, w| {
-        let bak_path = {
+        let (bak_path, legacy_notice) = {
             let mut s = sh.lock().unwrap();
             if s.pending_import.is_none() {
                 ui.set_modal("".into());
                 return;
             }
+            let was_legacy = s.legacy_unencrypted;
             match commit_import(&mut s) {
                 Ok(p) => {
                     ui.set_sel(-1);
                     rebuild(&ui, &s);
-                    p
+                    let notice = if was_legacy && !s.legacy_unencrypted { take_legacy_notice(&mut s).map(|p| (s.conf.clone(), p)) } else { None };
+                    (p, notice)
                 }
                 Err(e) => {
                     toast(&w, e);
@@ -1264,19 +2269,24 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         };
         ui.set_modal("".into());
-        toast(&w, format!("Backup importado. Cópia anterior: {}", bak_path.display()));
+        if let Some((conf, leg)) = legacy_notice {
+            show_legacy_notice(&w, conf, format!("Backup importado. Cópia: {}. Legado em texto puro continua em: {}", bak_path.display(), leg.display()));
+        } else {
+            toast(&w, format!("Backup importado. Cópia anterior: {}", bak_path.display()));
+        }
         ensure_workers_running(&w, &sh);
     });
 
     // ---------- playback ----------
     cb!(on_open_playback, |ui, _sh, _w| {
-        let now = chrono::Local::now();
+        let now = chrono::Local::now() - chrono::Duration::minutes(10);
         ui.set_p_date(now.format("%Y-%m-%d").to_string().into());
         ui.set_p_time(now.format("%H:%M").to_string().into());
         ui.set_modal("playback".into());
     });
     cb!(on_do_playback, |ui, sh, w, download| {
-        let Some(d) = dev_at(&sh.lock().unwrap(), ui.get_sel()) else { return };
+        let sel = ui.get_sel();
+        let Some(d) = dev_at(&sh.lock().unwrap(), sel) else { return };
         let ch = ui.get_v_sel() as u32 + 1;
         let start = chrono::NaiveDateTime::parse_from_str(&format!("{} {}", ui.get_p_date().trim(), ui.get_p_time().trim()), "%Y-%m-%d %H:%M");
         let dur = ui.get_p_dur().trim().parse::<u32>().ok().filter(|&m| rtsp::duration_secs(m).is_some());
@@ -1288,19 +2298,90 @@ fn main() -> Result<(), slint::PlatformError> {
             toast(&w, "Intervalo de data/duração fora do limite");
             return;
         };
+        // M4: recusa fim no futuro com aviso
+        if end > chrono::Local::now().naive_local() {
+            toast(&w, "O fim do intervalo não pode ser no futuro");
+            return;
+        };
+        let dl_stop = if download {
+            let mut s = sh.lock().unwrap();
+            if s.dl_stop.is_some() {
+                drop(s);
+                toast(&w, "Já existe um download em andamento");
+                return;
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            s.dl_stop = Some(stop.clone());
+            Some(stop)
+        } else {
+            None
+        };
         let f = "%Y_%m_%d_%H_%M_%S";
         let url = rtsp::playback_url(&d, ch, &start.format(f).to_string(), &end.format(f).to_string());
         ui.set_modal("view".into());
         let w = w.clone();
+        let sh = sh.clone();
         std::thread::spawn(move || {
-            if download {
-                let name = format!("{}_c{ch}_{}.mp4", d.name.replace(' ', "_"), start.format("%Y%m%d_%H%M"));
-                let Some(p) = rfd::FileDialog::new().set_file_name(name).add_filter("MP4", &["mp4"]).save_file() else { return };
-                toast(&w, "Baixando… (aguarde)");
-                let ok = rtsp::download(&url, &p, dur);
-                toast(&w, if ok { format!("Salvo em {}", p.display()) } else { "Falha no download".into() });
-            } else if let Err(e) = rtsp::play_mpv(&url, false, &[]) { toast(&w, e); }
+            if let Some(stop) = dl_stop {
+                // W8: nome sugerido usa a mesma limpeza de titles_path
+                let name = format!("{}_c{ch}_{}.mp4", rtsp::clean_name(&d.name), start.format("%Y%m%d_%H%M"));
+                let Some(p) = rfd::FileDialog::new().set_file_name(name).add_filter("MP4", &["mp4"]).save_file() else {
+                    let mut s = sh.lock().unwrap();
+                    if s.dl_stop.as_ref().is_some_and(|x| Arc::ptr_eq(x, &stop)) { s.dl_stop = None; }
+                    return;
+                };
+                let label = format!("Baixando {} — Canal {ch}", d.name);
+                let _ = w.upgrade_in_event_loop(move |ui| {
+                    ui.set_dl_label(label.into());
+                    ui.set_dl_pct(0);
+                    ui.set_dl_active(true);
+                    if ui.get_modal() == "view" {
+                        ui.set_modal("".into());
+                    }
+                });
+                let w_prog = w.clone();
+                let on_progress = Box::new(move |pct: u8| {
+                    let _ = w_prog.upgrade_in_event_loop(move |ui| {
+                        ui.set_dl_pct(i32::from(pct));
+                    });
+                });
+                let res = rtsp::download_with("ffmpeg", &url, &p, dur, &stop, Some(on_progress));
+                {
+                    let mut s = sh.lock().unwrap();
+                    if s.dl_stop.as_ref().is_some_and(|x| Arc::ptr_eq(x, &stop)) { s.dl_stop = None; }
+                }
+                let _ = w.upgrade_in_event_loop(|ui| {
+                    ui.set_dl_active(false);
+                    ui.set_dl_pct(0);
+                    ui.set_dl_label("".into());
+                });
+                let msg = match res {
+                    Ok(outcome) => outcome.message(),
+                    Err(e) => e,
+                };
+                toast(&w, msg);
+            } else {
+                let guard = ExtVideoGuard::acquire(&sh);
+                let w_err = w.clone();
+                if let Err(e) = rtsp::play_mpv(
+                    &url,
+                    false,
+                    &[],
+                    Some(Box::new(move |_| {
+                        toast(&w_err, "Falha na reprodução de vídeo");
+                    })),
+                    Some(Box::new(move || drop(guard))),
+                ) { toast(&w, e); }
+            }
         });
+    });
+
+    cb!(on_download_cancel, |ui, sh, w| {
+        let stop = sh.lock().unwrap().dl_stop.clone();
+        if let Some(stop) = stop && !stop.swap(true, SeqCst) {
+            ui.set_dl_label("Cancelando download…".into());
+            toast(&w, "Cancelando download…");
+        }
     });
 
     // ---------- PTZ ----------
@@ -1452,18 +2533,25 @@ fn main() -> Result<(), slint::PlatformError> {
             toast(&w, match r { Ok(()) => format!("Backup salvo em {}", p.display()), Err(e) => format!("Erro: {e}") });
         });
     });
-    cb!(on_import_bak, |ui, sh, w| {
+    cb!(on_import_bak, |ui, sh, _w| {
         ui.set_modal("".into());
         let st = sh.clone();
-        let _ = w;
         let w = ui.as_weak();
         std::thread::spawn(move || {
             let Some(p) = rfd::FileDialog::new().add_filter("Backup", &["bak"]).pick_file() else { return };
-            st.lock().unwrap().import_path = Some(p);
-            st.lock().unwrap().prompt = "import".into();
-            let _ = w.upgrade_in_event_loop(|ui| {
-                ui.set_pr_title("Importar backup".into()); ui.set_pr_label("SENHA DO BACKUP".into()); ui.set_pr_label2("".into());
-                ui.set_pr_secret(true); ui.set_pr_a("".into()); ui.set_pr_b("".into());
+            let w_cb = w.clone();
+            let _ = w.upgrade_in_event_loop(move |ui| {
+                if ui.get_page() != "main" {
+                    toast(&w_cb, "Importação descartada: volte à tela principal para importar o backup");
+                    return;
+                }
+                {
+                    let mut s = st.lock().unwrap();
+                    s.import_path = Some(p);
+                    s.prompt = "import".into();
+                }
+                ui.set_pr_title("Importar backup".into()); ui.set_pr_label0("".into()); ui.set_pr_label("SENHA DO BACKUP".into()); ui.set_pr_label2("".into());
+                ui.set_pr_secret(true); ui.set_pr_cur("".into()); ui.set_pr_a("".into()); ui.set_pr_b("".into());
                 ui.set_modal("prompt".into());
             });
         });
@@ -1512,10 +2600,11 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     cb!(on_mosaic_live, |ui, sh, w| {
         let main = ui.get_stream() == "Principal";
-        let s = sh.lock().unwrap();
+        let mut s = sh.lock().unwrap();
         let sel: Vec<(String, String)> = s.chans.iter().zip(&s.msel).filter(|(_, on)| **on)
             .map(|(&(i, c), _)| (format!("{} C{c}", s.devices[i].name), rtsp::live_url(&s.devices[i], c, main))).collect();
         if sel.is_empty() { toast(&w, "Marque ao menos uma câmera"); return; }
+        if sel.len() > player::MAX_MOSAICO { toast(&w, "Máximo de 16 câmeras no mosaico"); return; }
         ui.set_modal("".into());
         let (cols, rows) = grid(sel.len());
         if player::AVAILABLE.load(SeqCst) {
@@ -1525,16 +2614,31 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_grid_cols(cols as i32); ui.set_grid_rows(rows as i32);
             ui.set_grid_titles(ModelRc::new(VecModel::from(sel.iter().map(|(t, _)| slint::SharedString::from(t.as_str())).collect::<Vec<_>>())));
             if player::play_grid(urls, cols, rows) {
+                s.video_open = true;
+                drop(s);
+                notify_monitor();
                 ui.set_page("grid".into());
                 return;
             }
         }
+        drop(s);
+        let w_mosaic = w.clone();
         for (k, (title, url)) in sel.iter().enumerate() {
+            let guard = ExtVideoGuard::acquire(&sh);
+            let w_m = w_mosaic.clone();
             let (c, r) = (k % cols, k / cols);
             let px = if cols > 1 { c * 100 / (cols - 1) } else { 50 };
             let py = if rows > 1 { r * 100 / (rows - 1) } else { 50 };
             let extra = vec!["--ontop".into(), format!("--autofit={}%x{}%", 100 / cols, 100 / rows), format!("--geometry={px}%:{py}%"), format!("--title={title}")];
-            if let Err(e) = rtsp::play_mpv(url, true, &extra) { toast(&w, e); break; }
+            if let Err(e) = rtsp::play_mpv(
+                url,
+                true,
+                &extra,
+                Some(Box::new(move |_| {
+                    toast(&w_m, "Falha na reprodução de vídeo");
+                })),
+                Some(Box::new(move || drop(guard))),
+            ) { toast(&w, e); break; }
         }
     });
     cb!(on_mosaic_wall, |ui, sh, w| {
@@ -1553,9 +2657,11 @@ fn main() -> Result<(), slint::PlatformError> {
             last_ok: "".into(),
         }).collect::<Vec<_>>())));
         ui.set_modal("".into()); ui.set_page("wall".into());
+        s.video_open = true;
         s.wall_stop.store(true, SeqCst);
         let stop = Arc::new(AtomicBool::new(false));
         s.wall_stop = stop.clone();
+        notify_monitor();
         let sh2 = sh.clone();
         let w = w.clone();
         let h = std::thread::spawn(move || {
@@ -1582,7 +2688,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             let url = url.clone();
                             let i = *i;
                             hs.push(sc.spawn(move || {
-                                let snap_ok = rtsp::snapshot(&url, &p);
+                                let snap_ok = rtsp::snapshot_until(&url, &p, || stop.load(SeqCst));
                                 if stop.load(SeqCst) {
                                     let _ = std::fs::remove_file(&p);
                                     return (i, false);
@@ -1630,7 +2736,12 @@ fn main() -> Result<(), slint::PlatformError> {
         s.wall_threads.push(h);
     });
     cb!(on_close_wall, |ui, sh, _w| {
-        sh.lock().unwrap().wall_stop.store(true, SeqCst);
+        {
+            let mut s = sh.lock().unwrap();
+            s.wall_stop.store(true, SeqCst);
+            s.video_open = false;
+        }
+        notify_monitor();
         ui.set_page("main".into());
     });
 
@@ -1641,21 +2752,27 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut s = sh_close.lock().unwrap();
             s.diag_stop.store(true, SeqCst);
             s.wall_stop.store(true, SeqCst);
+            s.closing = true;
             stop_and_invalidate_ptz(&mut s, &w_close);
             drop(s);
-            ptz_flush();
+            notify_monitor();
             slint::CloseRequestResponse::HideWindow
         });
     }
 
-    ui.run()?;
+    let run_res = ui.run();
     let (wall_threads, thumbs_dir) = {
-        let mut s = sh.lock().unwrap();
+        let mut s = sh.lock().unwrap_or_else(|e| e.into_inner());
         s.diag_stop.store(true, SeqCst);
         s.wall_stop.store(true, SeqCst);
+        s.closing = true;
         stop_and_invalidate_ptz(&mut s, &ui.as_weak());
         (std::mem::take(&mut s.wall_threads), s.thumbs_dir.take())
     };
+    notify_monitor();
+    // M2/M9: encerra todos os filhos registrados (mpv, download, capturas e sondagens)
+    // antes de aguardar as threads, impedindo criação de novos processos e espera de 8s.
+    proc::shutdown_all();
     ptz_flush();
     for h in wall_threads {
         let _ = h.join();
@@ -1663,7 +2780,7 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Some(d) = thumbs_dir {
         let _ = std::fs::remove_dir_all(d);
     }
-    Ok(())
+    run_res
 }
 
 #[cfg(test)]
@@ -1702,7 +2819,7 @@ mod t {
         let lock_a = lock_conf(&dir).unwrap();
         // Processo B (filho real) não consegue obter lock nem migrar/salvar enquanto A está ativo
         let exe = std::env::current_exe().unwrap();
-        let mut child = std::process::Command::new(exe)
+        let mut child = proc::cmd(exe.to_str().unwrap())
             .args(["--exact", "t::n01_lock_exclusivo_dois_processos_e_troca_de_senha"])
             .env("SKALD_CHILD_LOCK_CHECK", "1")
             .env("SKALD_TEST_DIR", &dir)
@@ -1930,7 +3047,7 @@ mod t {
             std::fs::write(&conf, raw).unwrap();
             let ck = classify_conf(read_conf(&dir).unwrap()).unwrap();
             let mut st = S { conf: dir.clone(), ..Default::default() };
-            complete_login(&mut st, &ck, "local", "local").unwrap();
+            complete_login(&mut st, &ck, "local1234", "local1234").unwrap();
             let anterior = st.devices.clone();
             let novo = dev("Sul", "10.0.0.1", 4);
             match acao {
@@ -1959,9 +3076,9 @@ mod t {
             let copia = std::fs::read_to_string(backups.next().unwrap()).unwrap();
             assert!(backups.next().is_none());
             assert!(!copia.contains("senha-ficticia"), "{acao}");
-            assert_eq!(crypto::decrypt(&copia, "local").unwrap(), raw);
+            assert_eq!(crypto::decrypt(&copia, "local1234").unwrap(), raw);
             let mut recuperado = S { conf: dir.clone(), ..Default::default() };
-            complete_login(&mut recuperado, &classify_conf(Some(copia)).unwrap(), "local", "").unwrap();
+            complete_login(&mut recuperado, &classify_conf(Some(copia)).unwrap(), "local1234", "").unwrap();
             assert_eq!(recuperado.devices, anterior);
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -1976,7 +3093,7 @@ mod t {
 
         let ck = classify_conf(read_conf(&dir).unwrap()).unwrap();
         let mut st = S { conf: dir.clone(), ..Default::default() };
-        let msg = complete_login(&mut st, &ck, "1234", "1234").unwrap().expect("deve identificar conflito");
+        let msg = complete_login(&mut st, &ck, "12345678", "12345678").unwrap().expect("deve identificar conflito");
         assert!(msg.contains("1, 2"), "msg: {msg}");
         assert!(st.legacy_unencrypted);
         assert!(!st.need_thumbs);
@@ -2047,7 +3164,7 @@ mod t {
         assert!(confirm_delete(&mut st, "").is_err());
         assert_eq!(st.devices, orig);
         // 4) Troca de senha
-        assert!(apply_new_pass(&mut st, "pw_nova", "pw_nova").is_err());
+        assert!(apply_new_pass(&mut st, "pw_antiga", "pw_nova123", "pw_nova123").is_err());
         assert_eq!(st.pw, "pw_antiga");
         // 5) Importação
         st.pending_import = Some(vec![dev("Outra", "10.0.0.8", 4)]);
@@ -2556,5 +3673,1292 @@ mod t {
         slint::platform::update_timers_and_animations();
         send_enter(&ui);
         assert_eq!(opens.load(SeqCst), 1);
+
+        // 7) Mouse: um clique basta para trocar de campo e para acionar o botão depois de digitar
+        let click = |x: f32, y: f32| {
+            let position = slint::LogicalPosition::new(x, y);
+            let button = slint::platform::PointerEventButton::Left;
+            ui.window().dispatch_event(slint::platform::WindowEvent::PointerPressed { position, button });
+            ui.window().dispatch_event(slint::platform::WindowEvent::PointerReleased { position, button });
+        };
+        let send_x = || {
+            ui.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "x".into() });
+            ui.window().dispatch_event(slint::platform::WindowEvent::KeyReleased { text: "x".into() });
+        };
+        ui.set_f_name("".into());
+        ui.set_f_ip("".into());
+        ui.set_modal("form".into());
+        slint::platform::update_timers_and_animations();
+        click(590.0, 195.0);
+        send_x();
+        click(590.0, 394.0);
+        send_x();
+        assert_eq!((ui.get_f_name().as_str(), ui.get_f_ip().as_str()), ("x", "x"));
+        click(758.0, 585.0);
+        assert_eq!(saves.load(SeqCst), 2);
+    }
+
+    #[test]
+    fn m7_login_e_importacao_separam_formato_auth_e_leitura() {
+        let dir = rtsp::private_dir().unwrap();
+        let ds = vec![dev("Cam1", "10.0.0.1", 4)];
+        save(&dir, &ds, "senha_certa").unwrap();
+        let valid_enc = read_conf(&dir).unwrap().unwrap();
+
+        FAILS.store(0, SeqCst);
+        LOCK_UNTIL.store(0, SeqCst);
+
+        // Login: base64 inválido e truncado dizem formato inválido e NÃO contam como tentativa
+        let mut st = S { conf: dir.clone(), ..Default::default() };
+        let err_b64 = complete_login(&mut st, &ConfKind::Encrypted("!!!invalido!!!".into()), "x", "").unwrap_err();
+        assert_eq!(err_b64, "Cadastro corrompido ou formato inválido");
+        assert_eq!(FAILS.load(SeqCst), 0);
+
+        let trunc = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [1u8; 20]);
+        let err_trunc = complete_login(&mut st, &ConfKind::Encrypted(trunc), "x", "").unwrap_err();
+        assert_eq!(err_trunc, "Cadastro corrompido ou formato inválido");
+        assert_eq!(FAILS.load(SeqCst), 0);
+
+        // Login: senha incorreta (falha AES-GCM) conta tentativa e diz "Senha incorreta ou arquivo alterado"
+        let err_auth = complete_login(&mut st, &ConfKind::Encrypted(valid_enc.clone()), "errada", "").unwrap_err();
+        assert_eq!(err_auth, "Senha incorreta ou arquivo alterado");
+        assert_eq!(FAILS.load(SeqCst), 1);
+
+        // Login: senha correta zera contagem
+        complete_login(&mut st, &ConfKind::Encrypted(valid_enc), "senha_certa", "").unwrap();
+        assert_eq!(FAILS.load(SeqCst), 0);
+
+        // Importação: erro de leitura separado, formato separado, auth separado
+        let missing = dir.join("nao_existe.bak");
+        let e_read = prepare_import_from_path(&mut st, &missing, "qualquer").unwrap_err();
+        assert!(e_read.starts_with("Erro ao ler backup:"), "erro: {e_read}");
+
+        let bad_fmt = dir.join("corrompido.bak");
+        std::fs::write(&bad_fmt, "BKP:@@@invalido@@@").unwrap();
+        let e_fmt = prepare_import_from_path(&mut st, &bad_fmt, "qualquer").unwrap_err();
+        assert_eq!(e_fmt, "Cadastro corrompido ou formato inválido");
+
+        let ok_bak = dir.join("valido.bak");
+        export_backup(&dir, &ds, "pw_bak123", &ok_bak).unwrap();
+        let e_bak_auth = prepare_import_from_path(&mut st, &ok_bak, "pw_errada").unwrap_err();
+        assert_eq!(e_bak_auth, "Senha incorreta ou arquivo alterado");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m11_m12_alterar_senha_exige_atual_e_minimo_8_so_para_nova() {
+        let dir = rtsp::private_dir().unwrap();
+        let ds = vec![dev("Cam1", "10.0.0.1", 4)];
+        // Cadastro antigo já cifrado com senha curta de 4 caracteres continua entrando
+        save(&dir, &ds, "1234").unwrap();
+        let ck_enc = classify_conf(read_conf(&dir).unwrap()).unwrap();
+        let mut st = S { conf: dir.clone(), ..Default::default() };
+        complete_login(&mut st, &ck_enc, "1234", "").unwrap();
+        assert_eq!(st.pw, "1234");
+
+        // Primeiro uso e legado exigem mínimo 8 caracteres
+        let dir_new = rtsp::private_dir().unwrap();
+        let mut st_new = S { conf: dir_new.clone(), ..Default::default() };
+        assert!(complete_login(&mut st_new, &ConfKind::Absent, "1234567", "1234567").is_err());
+        assert!(complete_login(&mut st_new, &ConfKind::Legacy(ds.clone()), "1234567", "1234567").is_err());
+        complete_login(&mut st_new, &ConfKind::Absent, "12345678", "12345678").unwrap();
+        let _ = std::fs::remove_dir_all(&dir_new);
+
+        // Alterar senha exige senha atual e mínimo 8 caracteres na nova
+        assert!(apply_new_pass(&mut st, "errada", "novasenha1", "novasenha1").is_err());
+        assert_eq!(st.pw, "1234");
+        assert!(apply_new_pass(&mut st, "1234", "curta77", "curta77").is_err());
+        assert_eq!(st.pw, "1234");
+        apply_new_pass(&mut st, "1234", "novasenha1", "novasenha1").unwrap();
+        assert_eq!(st.pw, "novasenha1");
+        let raw = read_conf(&dir).unwrap().unwrap();
+        assert!(crypto::decrypt(&raw, "novasenha1").is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b8_renomear_move_titles_e_excluir_remove_sem_sobrescrever_e_so_apos_save() {
+        let dir = rtsp::private_dir().unwrap();
+        let d1 = dev("Portao", "10.0.0.1", 4);
+        let d2 = dev("Garagem", "10.0.0.2", 4);
+        save(&dir, &[d1.clone(), d2.clone()], "senha1234").unwrap();
+        rtsp::save_title(&dir, &d1, 1, "Entrada").unwrap();
+        rtsp::save_title(&dir, &d2, 1, "Subsolo").unwrap();
+
+        let mut st = S {
+            conf: dir.clone(),
+            devices: vec![d1.clone(), d2.clone()],
+            pw: "senha1234".into(),
+            ..Default::default()
+        };
+
+        // 1) Se o save falhar, .titles não é movido nem removido
+        std::fs::remove_file(dir.join("devices.conf")).unwrap();
+        std::fs::create_dir_all(dir.join("devices.conf")).unwrap();
+        st.editing = Some(0);
+        assert!(apply_save_form(&mut st, dev("PortaoNovo", "10.0.0.1", 4)).is_err());
+        assert!(rtsp::titles_path(&dir, &d1).exists());
+        assert!(!rtsp::titles_path(&dir, &dev("PortaoNovo", "10.0.0.1", 4)).exists());
+        st.pending_delete = Some((0, d1.clone()));
+        assert!(confirm_delete(&mut st, "").is_err());
+        assert!(rtsp::titles_path(&dir, &d1).exists());
+
+        // Restaura arquivo de cadastro válido
+        std::fs::remove_dir(dir.join("devices.conf")).unwrap();
+        save(&dir, &[d1.clone(), d2.clone()], "senha1234").unwrap();
+
+        // 2) Renomear move .titles para o novo nome
+        let d1_ren = dev("PortaoSul", "10.0.0.1", 4);
+        st.editing = Some(0);
+        apply_save_form(&mut st, d1_ren.clone()).unwrap();
+        assert!(!rtsp::titles_path(&dir, &d1).exists());
+        assert_eq!(rtsp::load_titles(&dir, &d1_ren).get(&1).map(String::as_str), Some("Entrada"));
+
+        // 3) Recusa renomeação quando já existe .titles órfão no destino, sem alterar cadastro nem arquivos
+        let d1_dest = dev("Existente", "10.0.0.1", 4);
+        rtsp::save_title(&dir, &d1_dest, 1, "NaoSobrescrever").unwrap();
+        let conf_before = std::fs::read(dir.join("devices.conf")).unwrap();
+        st.editing = Some(0);
+        assert!(apply_save_form(&mut st, d1_dest.clone()).is_err());
+        assert_eq!(st.devices[0], d1_ren);
+        assert_eq!(std::fs::read(dir.join("devices.conf")).unwrap(), conf_before);
+        assert_eq!(rtsp::load_titles(&dir, &d1_ren).get(&1).map(String::as_str), Some("Entrada"));
+        assert_eq!(rtsp::load_titles(&dir, &d1_dest).get(&1).map(String::as_str), Some("NaoSobrescrever"));
+
+        // 3b) Falha ao mover .titles mantém cadastro e títulos intactos
+        let d1_fail = dev("PortaoFalha", "10.0.0.1", 4);
+        st.editing = Some(0);
+        assert!(
+            apply_save_form_with(&mut st, d1_fail.clone(), |_, _| {
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "falha simulada"))
+            })
+            .is_err()
+        );
+        assert_eq!(st.devices[0], d1_ren);
+        assert_eq!(std::fs::read(dir.join("devices.conf")).unwrap(), conf_before);
+        assert_eq!(rtsp::load_titles(&dir, &d1_ren).get(&1).map(String::as_str), Some("Entrada"));
+        assert!(!rtsp::titles_path(&dir, &d1_fail).exists());
+
+        // 3c) Criar dispositivo novo com .titles órfão preserva títulos existentes
+        st.editing = None;
+        let d_orfao = dev("Existente", "10.0.0.9", 4);
+        apply_save_form(&mut st, d_orfao.clone()).unwrap();
+        assert_eq!(rtsp::load_titles(&dir, &d_orfao).get(&1).map(String::as_str), Some("NaoSobrescrever"));
+        request_delete_target(&mut st, 2, "").unwrap();
+        confirm_delete(&mut st, "").unwrap();
+
+        // 4) Excluir remove .titles do dispositivo excluído e preserva o do outro
+        request_delete_target(&mut st, 0, "").unwrap();
+        confirm_delete(&mut st, "").unwrap();
+        assert!(!rtsp::titles_path(&dir, &d1_ren).exists());
+        assert_eq!(rtsp::load_titles(&dir, &d2).get(&1).map(String::as_str), Some("Subsolo"));
+
+        // 5) Em conflito, excluir um dispositivo que compartilha .titles não apaga o .titles do outro
+        let c1 = dev("Casa 1", "10.0.0.3", 4);
+        let c2 = dev("Casa_1", "10.0.0.4", 4);
+        save_write_raw(&dir, &[c1.clone(), c2.clone()], "senha1234").unwrap();
+        rtsp::save_title(&dir, &c1, 1, "Compartilhado").unwrap();
+        let mut st_c = S {
+            conf: dir.clone(),
+            devices: vec![c1.clone(), c2.clone()],
+            pw: "senha1234".into(),
+            ..Default::default()
+        };
+        request_delete_target(&mut st_c, 0, "").unwrap();
+        confirm_delete(&mut st_c, "").unwrap();
+        assert_eq!(rtsp::load_titles(&dir, &c2).get(&1).map(String::as_str), Some("Compartilhado"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b10_fallback_rename_sem_sobrescrever_e_sem_destino_parcial() {
+        let dir = rtsp::private_dir().unwrap();
+        let dst = dir.join("devices.conf");
+
+        // 1) hard_link não suportado -> publicação integral via rename do temporário sincronizado
+        let created = copy_exclusive_bytes_no_replace_with(
+            b"conteudo-migrado",
+            &dst,
+            &dir,
+            |_, _| Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+        ).unwrap();
+        assert!(created);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"conteudo-migrado");
+        let sobras1 = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!sobras1, "temporário não deve sobrar após publicação");
+
+        // 2) Nunca sobrescreve arquivo já existente no caminho alternativo
+        let created_again = copy_exclusive_bytes_no_replace_with(
+            b"NAO_SOBRESCREVER",
+            &dst,
+            &dir,
+            |_, _| Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+        ).unwrap();
+        assert!(!created_again);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"conteudo-migrado");
+        let sobras2 = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!sobras2, "temporário não deve sobrar quando destino já existe");
+
+        // 3) Em falha no rename, não deixa destino parcial nem temporário
+        let dst_fail = dir.join("pasta_inexistente").join("devices.conf");
+        let res = copy_exclusive_bytes_no_replace_with(
+            b"nao-publicado",
+            &dst_fail,
+            &dir,
+            |_, _| Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+        );
+        assert!(res.is_err());
+        assert!(!dst_fail.exists(), "falha não pode deixar destino parcial");
+        let sobras3 = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!sobras3, "temporário não deve sobrar após falha no rename");
+
+        // 4) Destino criado em paralelo entre link_fn e publicação é preservado sem sobrescrever
+        let dst_race = dir.join("devices_race.conf");
+        let created_race = copy_exclusive_bytes_no_replace_with(
+            b"NAO_SOBRESCREVER_RACE",
+            &dst_race,
+            &dir,
+            |_, d| {
+                std::fs::write(d, b"criado-em-paralelo").unwrap();
+                Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+            },
+        ).unwrap();
+        assert!(!created_race);
+        assert_eq!(std::fs::read(&dst_race).unwrap(), b"criado-em-paralelo");
+        let sobras4 = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!sobras4, "temporário não deve sobrar após corrida no destino");
+
+        #[cfg(target_os = "linux")]
+        {
+            let rn_src1 = dir.join("rn_src1.tmp");
+            let rn_src2 = dir.join("rn_src2.tmp");
+            let rn_dst = dir.join("rn_dst.conf");
+            std::fs::write(&rn_src1, b"primeiro").unwrap();
+            std::fs::write(&rn_src2, b"segundo").unwrap();
+            rename_noreplace(&rn_src1, &rn_dst).unwrap();
+            assert!(!rn_src1.exists());
+            assert_eq!(std::fs::read(&rn_dst).unwrap(), b"primeiro");
+            let err = rename_noreplace(&rn_src2, &rn_dst).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&rn_dst).unwrap(), b"primeiro");
+            assert_eq!(std::fs::read(&rn_src2).unwrap(), b"segundo");
+            let nul_err = rename_noreplace(Path::new("a\0b"), &rn_dst).unwrap_err();
+            assert_eq!(nul_err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn titulos_compartilhados_por_inode_nao_apagam_nem_movem() {
+        let dir = rtsp::private_dir().unwrap();
+        let d_upper = dev("Casa", "10.0.0.1", 4);
+        let d_lower = dev("casa", "10.0.0.2", 4);
+        let d_unico = dev("Unico", "10.0.0.3", 4);
+        save(&dir, &[d_upper.clone(), d_lower.clone(), d_unico.clone()], "senha1234").unwrap();
+
+        // Simula FS case-insensitive (exFAT) via hard link entre Casa.titles e casa.titles
+        rtsp::save_title(&dir, &d_upper, 1, "Portaria").unwrap();
+        let p_upper = rtsp::titles_path(&dir, &d_upper);
+        let p_lower = rtsp::titles_path(&dir, &d_lower);
+        std::fs::hard_link(&p_upper, &p_lower).unwrap();
+        rtsp::save_title(&dir, &d_unico, 1, "Garagem").unwrap();
+
+        // 1) Renomear "Casa" -> "Matriz" não move o arquivo compartilhado com "casa"
+        let d_matriz = dev("Matriz", "10.0.0.1", 4);
+        let mut st = S {
+            conf: dir.clone(),
+            devices: vec![d_upper.clone(), d_lower.clone(), d_unico.clone()],
+            pw: "senha1234".into(),
+            editing: Some(0),
+            ..Default::default()
+        };
+        apply_save_form(&mut st, d_matriz.clone()).unwrap();
+        assert!(!rtsp::titles_path(&dir, &d_matriz).exists());
+        assert_eq!(rtsp::load_titles(&dir, &d_lower).get(&1).map(String::as_str), Some("Portaria"));
+
+        // 2) Excluir um dispositivo quando outro aponta para o mesmo inode (nomes diferentes mesmo sem case-fold) preserva o arquivo
+        let d_a = dev("LojaA", "10.0.0.4", 4);
+        let d_b = dev("LojaB", "10.0.0.5", 4);
+        rtsp::save_title(&dir, &d_a, 1, "Caixa").unwrap();
+        std::fs::hard_link(rtsp::titles_path(&dir, &d_a), rtsp::titles_path(&dir, &d_b)).unwrap();
+        save(&dir, &[d_a.clone(), d_b.clone(), d_unico.clone()], "senha1234").unwrap();
+        let mut st2 = S {
+            conf: dir.clone(),
+            devices: vec![d_a.clone(), d_b.clone(), d_unico.clone()],
+            pw: "senha1234".into(),
+            ..Default::default()
+        };
+        request_delete_target(&mut st2, 0, "").unwrap();
+        confirm_delete(&mut st2, "").unwrap();
+        assert!(rtsp::titles_path(&dir, &d_a).exists(), "arquivo compartilhado por inode não deve ser apagado");
+        assert_eq!(rtsp::load_titles(&dir, &d_b).get(&1).map(String::as_str), Some("Caixa"));
+
+        // 3) Exclusão normal (sem compartilhamento) continua apagando o .titles
+        request_delete_target(&mut st2, 1, "").unwrap();
+        confirm_delete(&mut st2, "").unwrap();
+        assert!(!rtsp::titles_path(&dir, &d_unico).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn salvar_titulo_recusa_arquivo_compartilhado_e_permite_separados() {
+        let dir = rtsp::private_dir().unwrap();
+        let d_upper = dev("Casa", "10.0.0.1", 4);
+        let d_lower = dev("casa", "10.0.0.2", 4);
+        let d_sep = dev("Separado", "10.0.0.3", 4);
+        let d_novo = dev("SemArquivo", "10.0.0.4", 4);
+        rtsp::save_title(&dir, &d_sep, 1, "OriginalSep").unwrap();
+
+        let st = S {
+            conf: dir.clone(),
+            devices: vec![d_upper.clone(), d_lower.clone(), d_sep.clone(), d_novo.clone()],
+            pw: "senha1234".into(),
+            ..Default::default()
+        };
+
+        #[cfg(unix)]
+        {
+            rtsp::save_title(&dir, &d_upper, 1, "Portaria").unwrap();
+            let p_upper = rtsp::titles_path(&dir, &d_upper);
+            let p_lower = rtsp::titles_path(&dir, &d_lower);
+            std::fs::hard_link(&p_upper, &p_lower).unwrap();
+            let orig = std::fs::read(&p_upper).unwrap();
+
+            let err0 = save_channel_title(&st, 0, 1, "Sobrescrito").unwrap_err();
+            assert!(err0.contains("compartilhados") && err0.contains("\"casa\"") && err0.contains("renomear"), "{err0}");
+            let err1 = save_channel_title(&st, 1, 2, "Sobrescrito2").unwrap_err();
+            assert!(err1.contains("compartilhados") && err1.contains("\"Casa\"") && err1.contains("renomear"), "{err1}");
+            assert_eq!(std::fs::read(&p_upper).unwrap(), orig);
+            assert_eq!(std::fs::read(&p_lower).unwrap(), orig);
+        }
+
+        // Dispositivo com arquivo separado continua salvando
+        save_channel_title(&st, 2, 1, "AtualizadoSep").unwrap();
+        assert_eq!(rtsp::load_titles(&dir, &d_sep).get(&1).map(String::as_str), Some("AtualizadoSep"));
+
+        // Dispositivo ainda sem arquivo .titles continua salvando
+        save_channel_title(&st, 3, 1, "NovoTitulo").unwrap();
+        assert_eq!(rtsp::load_titles(&dir, &d_novo).get(&1).map(String::as_str), Some("NovoTitulo"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_simbolico_titulos_compartilhados_recusa_salvar_e_preserva_ao_excluir() {
+        let dir = rtsp::private_dir().unwrap();
+        let d_a = dev("Alpha", "10.0.0.1", 4);
+        let d_b = dev("Beta", "10.0.0.2", 4);
+        save(&dir, &[d_a.clone(), d_b.clone()], "senha1234").unwrap();
+        rtsp::save_title(&dir, &d_a, 1, "Portaria").unwrap();
+        let p_a = rtsp::titles_path(&dir, &d_a);
+        let p_b = rtsp::titles_path(&dir, &d_b);
+        std::os::unix::fs::symlink(&p_a, &p_b).unwrap();
+        let orig = std::fs::read(&p_a).unwrap();
+
+        let mut st = S {
+            conf: dir.clone(),
+            devices: vec![d_a.clone(), d_b.clone()],
+            pw: "senha1234".into(),
+            ..Default::default()
+        };
+
+        let err_a = save_channel_title(&st, 0, 1, "SobrescritoA").unwrap_err();
+        assert!(err_a.contains("compartilhados") && err_a.contains("\"Beta\""), "{err_a}");
+        let err_b = save_channel_title(&st, 1, 2, "SobrescritoB").unwrap_err();
+        assert!(err_b.contains("compartilhados") && err_b.contains("\"Alpha\""), "{err_b}");
+        assert_eq!(std::fs::read(&p_a).unwrap(), orig);
+        assert_eq!(std::fs::read(&p_b).unwrap(), orig);
+
+        request_delete_target(&mut st, 0, "").unwrap();
+        confirm_delete(&mut st, "").unwrap();
+        assert!(p_a.exists() && p_b.exists(), "excluir A não pode apagar o arquivo usado por B");
+        assert_eq!(std::fs::read(&p_a).unwrap(), orig);
+        assert_eq!(std::fs::read(&p_b).unwrap(), orig);
+        assert_eq!(rtsp::load_titles(&dir, &d_b).get(&1).map(String::as_str), Some("Portaria"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b12_editing_fora_da_faixa_retorna_erro_sem_criar_item() {
+        let dir = rtsp::private_dir().unwrap();
+        let orig = vec![dev("Cam1", "10.0.0.1", 4)];
+        save(&dir, &orig, "senha1234").unwrap();
+        let mut st = S {
+            conf: dir.clone(),
+            devices: orig.clone(),
+            pw: "senha1234".into(),
+            editing: Some(5),
+            ..Default::default()
+        };
+        assert!(apply_save_form(&mut st, dev("Fantasma", "10.0.0.9", 4)).is_err());
+        // Salvar de novo com o formulário ainda aberto também não pode criar item
+        assert!(apply_save_form(&mut st, dev("Fantasma", "10.0.0.9", 4)).is_err());
+        assert_eq!(st.devices, orig);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m6_b4_b6_b9_b11_w6_regras_auxiliares() {
+        // M6: probe_all_with cancela entre lotes quando condição dispara
+        let d16 = dev("DVR16", "10.0.0.1", 16);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let stop_flag = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let completed = probe_all_with(
+            &d16,
+            || stop_flag.load(SeqCst),
+            |c| {
+                calls.fetch_add(1, SeqCst);
+                c <= 8
+            },
+            |c, _| {
+                seen.push(c);
+                stop_flag.store(true, SeqCst);
+            },
+        );
+        assert!(!completed);
+        assert_eq!(calls.load(SeqCst), 8, "segundo lote não deve iniciar após cancelamento");
+
+        // B4: reachable_addrs tenta todos os endereços até encontrar um acessível
+        let open_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let open_addr = open_listener.local_addr().unwrap();
+        let closed_addr = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        assert!(reachable_addrs([closed_addr, open_addr], Duration::from_millis(200)));
+
+        // B6: prune mantém só as 3 mais recentes com prefixo + 16 hex + .bak e preserva manuais
+        let dir = rtsp::private_dir().unwrap();
+        let keep_other = dir.join("outro.bak");
+        let keep_empty = dir.join("devices.conf.before-import-.bak");
+        let keep_manual = dir.join("devices.conf.before-import-original.bak");
+        let keep_short = dir.join("devices.conf.before-import-00001.bak");
+        let keep_nonhex = dir.join("devices.conf.before-import-0123456789abcdeg.bak");
+        let keep_long = dir.join("devices.conf.before-import-0123456789abcdef0.bak");
+        for p in [&keep_other, &keep_empty, &keep_manual, &keep_short, &keep_nonhex, &keep_long] {
+            std::fs::write(p, b"manual").unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        let mut created = Vec::new();
+        for i in 1u64..=5 {
+            let p = dir.join(format!("{BEFORE_IMPORT_PREFIX}{i:016x}{BEFORE_IMPORT_SUFFIX}"));
+            std::fs::write(&p, format!("b{i}")).unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+            created.push(p);
+        }
+        prune_before_import_backups(&dir, 3, created.last().map(PathBuf::as_path));
+        assert_eq!(list_before_import_backups(&dir).len(), 3);
+        assert!(keep_other.exists() && keep_empty.exists());
+        assert!(keep_manual.exists(), "backup manual não pode ser apagado");
+        assert!(keep_short.exists() && keep_nonhex.exists() && keep_long.exists());
+        assert!(!created[0].exists() && !created[1].exists());
+        assert!(created[2].exists() && created[3].exists() && created[4].exists());
+
+        // B9: legado não-UTF-8 é rejeitado ANTES de copiar para conf/devices.conf
+        let conf_b9 = rtsp::private_dir().unwrap();
+        let bad_leg = dir.join("legado_win1252.conf");
+        std::fs::write(&bad_leg, b"# name|type|ip|user|pass|max_channels\nPort\xe3o|dvr|1.2.3.4|u|p|4\n").unwrap();
+        let err_b9 = migrate_from(&conf_b9, &bad_leg, None).unwrap_err();
+        assert!(err_b9.contains("UTF-8"), "erro B9: {err_b9}");
+        assert!(!conf_b9.join("devices.conf").exists(), "não deve copiar legado inválido para pasta de config");
+        let _ = std::fs::remove_dir_all(&conf_b9);
+
+        // B11: filtro compara host sem diferenciar maiúsculas
+        let d_host = dev("Loja", "DVR.Local", 4);
+        assert!(is_shown(&d_host, "dvr.local"));
+        assert!(is_shown(&d_host, "DVR.LOCAL"));
+
+        // W6: detecção de nomes reservados do Windows
+        assert!(is_windows_reserved_stem("CON"));
+        assert!(is_windows_reserved_stem("con.1"));
+        assert!(is_windows_reserved_stem("lpt9"));
+        assert!(!is_windows_reserved_stem("Console"));
+        #[cfg(not(windows))]
+        assert!(check_names(&[dev("Casa", "1.2.3.4", 4), dev("casa", "1.2.3.5", 4)]).is_ok());
+        #[cfg(windows)]
+        {
+            assert!(check_names(&[dev("Casa", "1.2.3.4", 4), dev("casa", "1.2.3.5", 4)]).is_err());
+            assert!(check_names(&[dev("CON", "1.2.3.4", 4)]).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b8_migracao_cache_legado_unica_nao_ressuscita_titulos() {
+        let conf = rtsp::private_dir().unwrap();
+        let old_cache = rtsp::private_dir().unwrap();
+        let no_legacy = conf.join("nao-existe-legacy.conf");
+        let partial = conf.join(format!("{TITLES_MIGRATED_MARKER}.parcial"));
+
+        let d_casa = dev("Casa", "10.0.0.1", 4);
+        let d_loja = dev("Loja", "10.0.0.2", 4);
+        let d_matriz = dev("Matriz", "10.0.0.1", 4);
+
+        let old_casa = rtsp::titles_path(&old_cache, &d_casa);
+        let old_loja = rtsp::titles_path(&old_cache, &d_loja);
+        std::fs::write(&old_casa, "1|Portaria\n").unwrap();
+        std::fs::write(&old_loja, "1|Caixa\n").unwrap();
+
+        // Diretório com sufixo .titles não é título e não impede o marcador
+        let dir_titles = old_cache.join("Quebrado.titles");
+        std::fs::create_dir_all(&dir_titles).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::PermissionsExt;
+
+            // Falha real determinística: link simbólico pendente
+            let d_pend = dev("Pendente", "10.0.0.3", 4);
+            let pend_target = old_cache.join("alvo_pendente.txt");
+            let old_pend = rtsp::titles_path(&old_cache, &d_pend);
+            std::os::unix::fs::symlink(&pend_target, &old_pend).unwrap();
+
+            // Nomes com quebra de linha e não UTF-8 não corrompem a lista .parcial
+            let weird_nl = old_cache.join("com\nquebra.titles");
+            let weird_raw = old_cache.join(std::ffi::OsStr::from_bytes(b"nao_utf8_\xff.titles"));
+            std::fs::write(&weird_nl, "1|NL\n").unwrap();
+            std::fs::write(&weird_raw, "1|RAW\n").unwrap();
+
+            // 1ª abertura: falha real em Pendente impede marcador e grava .parcial (0600) com nomes já tratados
+            migrate_from(&conf, &no_legacy, Some(&old_cache)).unwrap();
+            assert!(!conf.join(TITLES_MIGRATED_MARKER).exists(), "marcador não deve ser gravado com falha parcial");
+            assert!(partial.exists(), "progresso parcial deve ser registrado");
+            assert_eq!(std::fs::metadata(&partial).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(rtsp::load_titles(&conf, &d_casa).get(&1).map(String::as_str), Some("Portaria"));
+            assert_eq!(rtsp::load_titles(&conf, &d_loja).get(&1).map(String::as_str), Some("Caixa"));
+            assert!(!conf.join("Quebrado.titles").exists(), "diretório .titles deve ser ignorado");
+
+            // Entre a 1ª migração incompleta e a 2ª abertura: renomeia Casa -> Matriz, exclui Loja e apaga os nomes especiais
+            save(&conf, &[d_casa.clone(), d_loja.clone()], "senha1234").unwrap();
+            let mut st = S {
+                conf: conf.clone(),
+                devices: vec![d_casa.clone(), d_loja.clone()],
+                pw: "senha1234".into(),
+                editing: Some(0),
+                ..Default::default()
+            };
+            apply_save_form(&mut st, d_matriz.clone()).unwrap();
+            request_delete_target(&mut st, 1, "").unwrap();
+            confirm_delete(&mut st, "").unwrap();
+            std::fs::remove_file(conf.join("com\nquebra.titles")).unwrap();
+            std::fs::remove_file(conf.join(std::ffi::OsStr::from_bytes(b"nao_utf8_\xff.titles"))).unwrap();
+
+            // 2ª abertura (falha ainda ativa): não restaura Loja, Casa nem os nomes especiais
+            migrate_from(&conf, &no_legacy, Some(&old_cache)).unwrap();
+            assert!(!conf.join(TITLES_MIGRATED_MARKER).exists());
+            assert!(!rtsp::titles_path(&conf, &d_loja).exists(), "Loja.titles excluído não pode voltar");
+            assert!(!rtsp::titles_path(&conf, &d_casa).exists(), "Casa.titles renomeado não pode voltar");
+            assert!(!conf.join("com\nquebra.titles").exists());
+            assert!(!conf.join(std::ffi::OsStr::from_bytes(b"nao_utf8_\xff.titles")).exists());
+
+            // Quando a falha some (link simbólico passa a apontar para arquivo regular), copia Pendente,
+            // grava marcador (mesmo com diretório Quebrado.titles presente) e apaga .parcial
+            std::fs::write(&pend_target, "1|Fundo\n").unwrap();
+            migrate_from(&conf, &no_legacy, Some(&old_cache)).unwrap();
+            assert!(conf.join(TITLES_MIGRATED_MARKER).exists(), "diretório .titles não deve impedir marcador");
+            assert!(!partial.exists(), ".parcial deve ser apagado após concluir");
+            assert_eq!(rtsp::load_titles(&conf, &d_pend).get(&1).map(String::as_str), Some("Fundo"));
+            assert!(!rtsp::titles_path(&conf, &d_loja).exists());
+            assert!(!rtsp::titles_path(&conf, &d_casa).exists());
+            assert_eq!(rtsp::load_titles(&conf, &d_matriz).get(&1).map(String::as_str), Some("Portaria"));
+        }
+
+        #[cfg(not(unix))]
+        {
+            // Migração com diretório .titles presente conclui normalmente e grava marcador
+            migrate_from(&conf, &no_legacy, Some(&old_cache)).unwrap();
+            assert!(conf.join(TITLES_MIGRATED_MARKER).exists());
+            assert!(!partial.exists());
+            assert_eq!(rtsp::load_titles(&conf, &d_casa).get(&1).map(String::as_str), Some("Portaria"));
+            assert_eq!(rtsp::load_titles(&conf, &d_loja).get(&1).map(String::as_str), Some("Caixa"));
+
+            save(&conf, &[d_casa.clone(), d_loja.clone()], "senha1234").unwrap();
+            let mut st = S {
+                conf: conf.clone(),
+                devices: vec![d_casa.clone(), d_loja.clone()],
+                pw: "senha1234".into(),
+                editing: Some(0),
+                ..Default::default()
+            };
+            apply_save_form(&mut st, d_matriz.clone()).unwrap();
+            request_delete_target(&mut st, 1, "").unwrap();
+            confirm_delete(&mut st, "").unwrap();
+        }
+
+        // Reinicialização (nova chamada a migrate_from com marcador presente) não ressuscita títulos antigos
+        migrate_from(&conf, &no_legacy, Some(&old_cache)).unwrap();
+        assert!(!rtsp::titles_path(&conf, &d_casa).exists(), "título renomeado não pode voltar");
+        assert!(!rtsp::titles_path(&conf, &d_loja).exists(), "título excluído não pode voltar");
+        assert_eq!(rtsp::load_titles(&conf, &d_matriz).get(&1).map(String::as_str), Some("Portaria"));
+        assert!(old_casa.exists() && old_loja.exists(), "arquivos legados continuam preservados");
+
+        let _ = std::fs::remove_dir_all(&conf);
+        let _ = std::fs::remove_dir_all(&old_cache);
+    }
+
+    #[test]
+    fn migracao_titulos_falha_progresso_bloqueia_e_preserva_aviso_legado() {
+        let leg_txt = "# name|type|ip|user|pass|max_channels|rtsp_port|brand\nCasa|dvr|10.0.0.1|u|p|4|554|dahua\n";
+
+        // 1) Diretório não vazio no caminho do .parcial devolve Err, não copia devices.conf;
+        //    após remover o obstáculo a abertura conclui e devolve Ok(Some(caminho)).
+        let conf = rtsp::private_dir().unwrap();
+        let old_cache = rtsp::private_dir().unwrap();
+        let src_dir = rtsp::private_dir().unwrap();
+        let legacy = src_dir.join("devices.conf");
+        std::fs::write(&legacy, leg_txt).unwrap();
+        let d_casa = dev("Casa", "10.0.0.1", 4);
+        std::fs::write(rtsp::titles_path(&old_cache, &d_casa), "1|Portaria\n").unwrap();
+
+        let partial = conf.join(format!("{TITLES_MIGRATED_MARKER}.parcial"));
+        std::fs::create_dir_all(&partial).unwrap();
+        std::fs::write(partial.join("obstaculo"), b"x").unwrap();
+
+        assert!(read_partial_migrated(&partial).is_err());
+        assert!(write_partial_migrated(&conf, &partial, &std::collections::BTreeSet::from(["Casa.titles".into()])).is_err());
+        assert!(migrate_from(&conf, &legacy, Some(&old_cache)).is_err());
+        assert!(!conf.join("devices.conf").exists(), "não deve copiar devices.conf quando títulos falham");
+
+        std::fs::remove_dir_all(&partial).unwrap();
+        let migrated = migrate_from(&conf, &legacy, Some(&old_cache)).unwrap();
+        let expected_leg = std::fs::canonicalize(&legacy).unwrap_or_else(|_| legacy.clone());
+        assert_eq!(migrated, Some(expected_leg));
+        assert!(conf.join("devices.conf").exists());
+        assert!(conf.join(TITLES_MIGRATED_MARKER).exists());
+        assert_eq!(rtsp::load_titles(&conf, &d_casa).get(&1).map(String::as_str), Some("Portaria"));
+
+        let _ = std::fs::remove_dir_all(&conf);
+        let _ = std::fs::remove_dir_all(&old_cache);
+        let _ = std::fs::remove_dir_all(&src_dir);
+
+        // 2) .parcial ilegível (conteúdo não UTF-8) devolve Err e não copia devices.conf
+        let conf2 = rtsp::private_dir().unwrap();
+        let old2 = rtsp::private_dir().unwrap();
+        let src2 = rtsp::private_dir().unwrap();
+        let leg2 = src2.join("devices.conf");
+        std::fs::write(&leg2, leg_txt).unwrap();
+        std::fs::write(rtsp::titles_path(&old2, &d_casa), "1|Portaria\n").unwrap();
+        let partial2 = conf2.join(format!("{TITLES_MIGRATED_MARKER}.parcial"));
+        std::fs::write(&partial2, [0xffu8, 0xfe, 0xfd]).unwrap();
+        assert!(read_partial_migrated(&partial2).is_err());
+        assert!(migrate_from(&conf2, &leg2, Some(&old2)).is_err());
+        assert!(!conf2.join("devices.conf").exists());
+        let _ = std::fs::remove_dir_all(&conf2);
+        let _ = std::fs::remove_dir_all(&old2);
+        let _ = std::fs::remove_dir_all(&src2);
+
+        // 3) Falha ao gravar .parcial (e ao gravar marcador sem progresso salvo) devolve Err;
+        //    na próxima abertura cópias já existentes são reconhecidas e registradas.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let d_pend = dev("Pendente", "10.0.0.3", 4);
+
+            // 3a) Falha parcial com .parcial impossível de gravar
+            let conf3 = rtsp::private_dir().unwrap();
+            let old3 = rtsp::private_dir().unwrap();
+            let src3 = rtsp::private_dir().unwrap();
+            let leg3 = src3.join("devices.conf");
+            std::fs::write(&leg3, leg_txt).unwrap();
+            std::fs::write(rtsp::titles_path(&old3, &d_casa), "1|Portaria\n").unwrap();
+            std::fs::write(rtsp::titles_path(&conf3, &d_casa), "1|Portaria\n").unwrap();
+            std::os::unix::fs::symlink(old3.join("inexistente"), rtsp::titles_path(&old3, &d_pend)).unwrap();
+
+            std::fs::set_permissions(&conf3, std::fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(migrate_from(&conf3, &leg3, Some(&old3)).is_err());
+            std::fs::set_permissions(&conf3, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!conf3.join("devices.conf").exists());
+
+            let mig3 = migrate_from(&conf3, &leg3, Some(&old3)).unwrap();
+            assert_eq!(mig3, Some(std::fs::canonicalize(&leg3).unwrap_or_else(|_| leg3.clone())));
+            assert!(conf3.join("devices.conf").exists());
+            let done3 = read_partial_migrated(&conf3.join(format!("{TITLES_MIGRATED_MARKER}.parcial"))).unwrap();
+            assert!(done3.contains("Casa.titles"), "cópia existente deve ser registrada: {done3:?}");
+            let _ = std::fs::remove_dir_all(&conf3);
+            let _ = std::fs::remove_dir_all(&old3);
+            let _ = std::fs::remove_dir_all(&src3);
+
+            // 3b) Tudo copiado, mas falha ao gravar marcador e .parcial
+            let conf4 = rtsp::private_dir().unwrap();
+            let old4 = rtsp::private_dir().unwrap();
+            let src4 = rtsp::private_dir().unwrap();
+            let leg4 = src4.join("devices.conf");
+            std::fs::write(&leg4, leg_txt).unwrap();
+            std::fs::write(rtsp::titles_path(&old4, &d_casa), "1|Portaria\n").unwrap();
+            std::fs::write(rtsp::titles_path(&conf4, &d_casa), "1|Portaria\n").unwrap();
+
+            std::fs::set_permissions(&conf4, std::fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(migrate_from(&conf4, &leg4, Some(&old4)).is_err());
+            std::fs::set_permissions(&conf4, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!conf4.join("devices.conf").exists());
+
+            let mig4 = migrate_from(&conf4, &leg4, Some(&old4)).unwrap();
+            assert_eq!(mig4, Some(std::fs::canonicalize(&leg4).unwrap_or_else(|_| leg4.clone())));
+            assert!(conf4.join("devices.conf").exists());
+            assert!(conf4.join(TITLES_MIGRATED_MARKER).exists());
+            let _ = std::fs::remove_dir_all(&conf4);
+            let _ = std::fs::remove_dir_all(&old4);
+            let _ = std::fs::remove_dir_all(&src4);
+        }
+    }
+
+    #[test]
+    fn m6_sessoes_externas_pausam_monitor_e_decrementam_em_saida_e_falha() {
+        let sh: Sh = Arc::new(Mutex::new(S::default()));
+        assert!(!monitor_paused(&sh.lock().unwrap()));
+
+        // Múltiplas sessões externas mantêm o monitor pausado até todas encerrarem
+        let g1 = ExtVideoGuard::acquire(&sh);
+        let g2 = ExtVideoGuard::acquire(&sh);
+        assert_eq!(sh.lock().unwrap().ext_video_open, 2);
+        assert!(monitor_paused(&sh.lock().unwrap()));
+        drop(g1);
+        assert_eq!(sh.lock().unwrap().ext_video_open, 1);
+        assert!(monitor_paused(&sh.lock().unwrap()));
+
+        // Thread aguardando na Condvar acorda quando última sessão externa fecha
+        let sh_w = sh.clone();
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_t = woke.clone();
+        let waiter = std::thread::spawn(move || {
+            let mut s = sh_w.lock().unwrap();
+            while monitor_paused(&s) {
+                s = monitor_cv().wait(s).unwrap();
+            }
+            woke_t.store(true, SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!woke.load(SeqCst));
+        drop(g2);
+        waiter.join().unwrap();
+        assert!(woke.load(SeqCst));
+        assert_eq!(sh.lock().unwrap().ext_video_open, 0);
+
+        // Falha ao iniciar mpv decrementa imediatamente; saída normal decrementa ao sair
+        #[cfg(unix)]
+        {
+            let reg = Arc::new(proc::Registry::new());
+            let g_fail = ExtVideoGuard::acquire(&sh);
+            let res = rtsp::spawn_mpv_prepared_in(
+                reg.clone(),
+                "/bin/nonexistent-mpv-binary",
+                || Ok((None, Vec::new())),
+                None,
+                Some(Box::new(move || drop(g_fail))),
+                None,
+            );
+            assert!(res.is_err());
+            assert_eq!(sh.lock().unwrap().ext_video_open, 0, "falha ao iniciar deve decrementar");
+
+            let g_ok = ExtVideoGuard::acquire(&sh);
+            assert_eq!(sh.lock().unwrap().ext_video_open, 1);
+            let h = rtsp::spawn_mpv_prepared_in(
+                reg,
+                "true",
+                || Ok((None, Vec::new())),
+                None,
+                Some(Box::new(move || drop(g_ok))),
+                None,
+            )
+            .unwrap();
+            h.join().unwrap();
+            assert_eq!(sh.lock().unwrap().ext_video_open, 0, "saída normal deve decrementar");
+        }
+    }
+
+    #[test]
+    fn origem_legado_persistida_sobrevive_reabertura_e_some_apos_aviso() {
+        let leg_a = "# name|type|ip|user|pass|max_channels|rtsp_port|brand\nCasa|dvr|10.0.0.1|u|p|4|554|dahua\n";
+        let leg_b = "# name|type|ip|user|pass|max_channels|rtsp_port|brand\nOutro|dvr|10.0.0.2|u|p|4|554|dahua\n";
+
+        let conf = rtsp::private_dir().unwrap();
+        let dir_orig = rtsp::private_dir().unwrap();
+        let dir_other = rtsp::private_dir().unwrap();
+
+        #[cfg(unix)]
+        let orig_path = {
+            use std::os::unix::ffi::OsStrExt;
+            let sub = dir_orig.join(std::ffi::OsStr::from_bytes(b"pasta_\xff_legado"));
+            std::fs::create_dir_all(&sub).unwrap();
+            sub.join("devices.conf")
+        };
+        #[cfg(not(unix))]
+        let orig_path = dir_orig.join("devices.conf");
+
+        std::fs::write(&orig_path, leg_a).unwrap();
+        let orig_canon = std::fs::canonicalize(&orig_path).unwrap_or_else(|_| orig_path.clone());
+
+        let other_path = dir_other.join("devices.conf");
+        std::fs::write(&other_path, leg_b).unwrap();
+
+        // 1) Migra da pasta original e grava registro privado .legado-origem
+        let mig = migrate_from(&conf, &orig_path, None).unwrap();
+        assert_eq!(mig, Some(orig_canon.clone()));
+        assert!(conf.join(LEGACY_ORIGIN_FILE).is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(conf.join(LEGACY_ORIGIN_FILE)).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // 2) Reabrir de outra pasta (sem devices.conf) recupera o caminho original
+        let kind_leg = classify_conf(read_conf(&conf).unwrap()).unwrap();
+        let absent_cwd = dir_other.join("inexistente.conf");
+        assert_eq!(
+            resolve_legacy_plain_path(&conf, &kind_leg, &absent_cwd).unwrap(),
+            Some(orig_canon.clone())
+        );
+
+        // 3) Outra pasta com devices.conf diferente não muda o caminho registrado
+        assert_eq!(
+            resolve_legacy_plain_path(&conf, &kind_leg, &other_path).unwrap(),
+            Some(orig_canon.clone())
+        );
+
+        // 4) Queda depois de cifrar e antes do aviso: cadastro já cifrado ainda recupera o aviso
+        let mut st = S {
+            conf: conf.clone(),
+            legacy_plain_path: Some(orig_canon.clone()),
+            ..Default::default()
+        };
+        complete_login(&mut st, &kind_leg, "senha1234", "senha1234").unwrap();
+        assert!(!st.legacy_unencrypted);
+        assert!(conf.join(LEGACY_ORIGIN_FILE).exists(), "registro só some ao mostrar aviso");
+
+        let kind_enc = classify_conf(read_conf(&conf).unwrap()).unwrap();
+        assert!(matches!(kind_enc, ConfKind::Encrypted(_)));
+        let recovered = resolve_legacy_plain_path(&conf, &kind_enc, &other_path).unwrap();
+        assert_eq!(recovered, Some(orig_canon.clone()));
+
+        // 5) Retirar o caminho da memória não apaga o registro; a etapa final apaga
+        st.legacy_plain_path = recovered;
+        assert_eq!(take_legacy_notice(&mut st), Some(orig_canon.clone()));
+        assert!(st.legacy_plain_path.is_none());
+        assert!(conf.join(LEGACY_ORIGIN_FILE).exists(), "retirar da memória não deve apagar o registro");
+        assert_eq!(
+            resolve_legacy_plain_path(&conf, &kind_enc, &other_path).unwrap(),
+            Some(orig_canon.clone()),
+            "reabertura antes do fim do aviso ainda deve recuperar a origem"
+        );
+        remove_legacy_origin(&conf);
+        assert!(!conf.join(LEGACY_ORIGIN_FILE).exists(), "etapa final deve apagar o registro");
+        assert_eq!(resolve_legacy_plain_path(&conf, &kind_enc, &other_path).unwrap(), None);
+
+        // 6) Se a origem registrada não existe mais, não avisa e apaga o registro
+        let gone_path = dir_orig.join("removido.conf");
+        write_legacy_origin(&conf, &gone_path).unwrap();
+        assert_eq!(resolve_legacy_plain_path(&conf, &kind_enc, &other_path).unwrap(), None);
+        assert!(!conf.join(LEGACY_ORIGIN_FILE).exists());
+
+        // 7) Sem registro (versão anterior): só deduz pela pasta atual se os bytes forem iguais
+        let conf_old = rtsp::private_dir().unwrap();
+        std::fs::write(conf_old.join("devices.conf"), leg_a).unwrap();
+        let kind_old = classify_conf(read_conf(&conf_old).unwrap()).unwrap();
+        assert_eq!(
+            resolve_legacy_plain_path(&conf_old, &kind_old, &other_path).unwrap(),
+            None,
+            "bytes diferentes não devem deduzir origem"
+        );
+        assert_eq!(
+            resolve_legacy_plain_path(&conf_old, &kind_old, &orig_path).unwrap(),
+            Some(orig_canon.clone()),
+            "bytes iguais devem deduzir origem"
+        );
+
+        // 8) Erro de leitura no registro (ex: diretório) devolve Err
+        std::fs::create_dir_all(conf_old.join(LEGACY_ORIGIN_FILE)).unwrap();
+        assert!(resolve_legacy_plain_path(&conf_old, &kind_old, &orig_path).is_err());
+
+        // 9) Registro impossível de gravar devolve Err e não copia devices.conf
+        let conf_err = rtsp::private_dir().unwrap();
+        std::fs::create_dir_all(conf_err.join(LEGACY_ORIGIN_FILE)).unwrap();
+        assert!(migrate_from(&conf_err, &orig_path, None).is_err());
+        assert!(!conf_err.join("devices.conf").exists(), "não deve copiar quando falha gravar registro");
+
+        let _ = std::fs::remove_dir_all(&conf);
+        let _ = std::fs::remove_dir_all(&conf_old);
+        let _ = std::fs::remove_dir_all(&conf_err);
+        let _ = std::fs::remove_dir_all(&dir_orig);
+        let _ = std::fs::remove_dir_all(&dir_other);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_simbolico_titulos_sem_compartilhamento_move_reverte_e_remove_preservando_alvo() {
+        let conf = rtsp::private_dir().unwrap();
+        let ext_dir = rtsp::private_dir().unwrap();
+        let target_file = ext_dir.join("titulos_reais.txt");
+        let target_bytes = b"1|Portaria\n2|Garagem\n";
+        std::fs::write(&target_file, target_bytes).unwrap();
+
+        let d_casa = dev("Casa", "10.0.0.1", 4);
+        let d_loja = dev("Loja", "10.0.0.1", 4);
+        save(&conf, std::slice::from_ref(&d_casa), "senha1234").unwrap();
+        let p_casa = rtsp::titles_path(&conf, &d_casa);
+        let p_loja = rtsp::titles_path(&conf, &d_loja);
+        std::os::unix::fs::symlink(&target_file, &p_casa).unwrap();
+
+        // 1) Falha ao salvar devolve o link ao nome antigo e preserva o alvo
+        let mut st_fail = S {
+            conf: conf.clone(),
+            devices: vec![d_casa.clone()],
+            pw: "senha1234".into(),
+            editing: Some(0),
+            ..Default::default()
+        };
+        let conf_file = conf.join("devices.conf");
+        std::fs::remove_file(&conf_file).unwrap();
+        std::fs::create_dir_all(&conf_file).unwrap();
+        assert!(apply_save_form(&mut st_fail, d_loja.clone()).is_err());
+        assert!(std::fs::symlink_metadata(&p_casa).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&p_loja).is_err());
+        assert_eq!(std::fs::read(&target_file).unwrap(), target_bytes);
+        std::fs::remove_dir_all(&conf_file).unwrap();
+        save(&conf, std::slice::from_ref(&d_casa), "senha1234").unwrap();
+
+        // 2) Renomear para Loja move a entrada do link e não sobra Casa.titles
+        let mut st = S {
+            conf: conf.clone(),
+            devices: vec![d_casa.clone()],
+            pw: "senha1234".into(),
+            editing: Some(0),
+            ..Default::default()
+        };
+        apply_save_form(&mut st, d_loja.clone()).unwrap();
+        assert!(std::fs::symlink_metadata(&p_casa).is_err(), "Casa.titles não deve sobrar");
+        assert!(std::fs::symlink_metadata(&p_loja).unwrap().file_type().is_symlink());
+        assert_eq!(rtsp::load_titles(&conf, &d_loja).get(&1).map(String::as_str), Some("Portaria"));
+        assert_eq!(std::fs::read(&target_file).unwrap(), target_bytes);
+
+        // 3) Excluir Loja remove só o link e preserva o alvo
+        request_delete_target(&mut st, 0, "").unwrap();
+        confirm_delete(&mut st, "").unwrap();
+        assert!(std::fs::symlink_metadata(&p_loja).is_err(), "link Loja.titles deve ser removido");
+        assert_eq!(std::fs::read(&target_file).unwrap(), target_bytes, "alvo deve permanecer intacto");
+
+        let _ = std::fs::remove_dir_all(&conf);
+        let _ = std::fs::remove_dir_all(&ext_dir);
+    }
+
+    #[test]
+    fn migracao_titulos_cache_ilegivel_nao_ressuscita_excluido_ou_renomeado() {
+        let d_casa = dev("Casa", "10.0.0.1", 4);
+        let d_loja = dev("Loja", "10.0.0.2", 4);
+        let d_matriz = dev("Matriz", "10.0.0.1", 4);
+        let no_legacy = PathBuf::from("/tmp/skald-inexistente-legado.conf");
+
+        // 1) Excluir com cache antigo ilegível (arquivo comum no lugar da pasta):
+        //    não bloqueia abertura; ao tornar legível, Casa.titles não volta e Loja.titles ainda migra.
+        let conf = rtsp::private_dir().unwrap();
+        let cache_parent = rtsp::private_dir().unwrap();
+        let old_cache = cache_parent.join("cameras");
+        std::fs::write(&old_cache, b"bloqueado").unwrap();
+        save(&conf, &[d_casa.clone(), d_loja.clone()], "senha1234").unwrap();
+
+        migrate_from(&conf, &no_legacy, Some(&old_cache)).unwrap();
+        assert!(!conf.join(TITLES_MIGRATED_MARKER).exists());
+
+        let mut st = S {
+            conf: conf.clone(),
+            devices: vec![d_casa.clone(), d_loja.clone()],
+            pw: "senha1234".into(),
+            ..Default::default()
+        };
+        request_delete_target(&mut st, 0, "").unwrap();
+        confirm_delete(&mut st, "").unwrap();
+
+        // Torna cache antigo legível com Casa.titles e Loja.titles
+        std::fs::remove_file(&old_cache).unwrap();
+        std::fs::create_dir_all(&old_cache).unwrap();
+        std::fs::write(rtsp::titles_path(&old_cache, &d_casa), "1|Portaria\n").unwrap();
+        std::fs::write(rtsp::titles_path(&old_cache, &d_loja), "1|Caixa\n").unwrap();
+
+        migrate_from(&conf, &no_legacy, Some(&old_cache)).unwrap();
+        assert!(!rtsp::titles_path(&conf, &d_casa).exists(), "Casa.titles excluído não pode voltar");
+        assert_eq!(rtsp::load_titles(&conf, &d_loja).get(&1).map(String::as_str), Some("Caixa"));
+        assert!(conf.join(TITLES_MIGRATED_MARKER).exists());
+
+        // 2) Cache antigo ilegível recusa renomear (Casa -> Matriz) sem alterar nada;
+        //    edição sem trocar nome do arquivo de títulos funciona; cache inexistente permite;
+        //    títulos já na pasta de configuração permitem; após corrigir cache e migrar,
+        //    renomear funciona e Matriz recebe os títulos.
+        let conf2 = rtsp::private_dir().unwrap();
+        let old_file2 = cache_parent.join("cameras_ren");
+        std::fs::write(&old_file2, b"bloqueado").unwrap();
+        save(&conf2, &[d_casa.clone(), d_loja.clone()], "senha1234").unwrap();
+        migrate_from(&conf2, &no_legacy, Some(&old_file2)).unwrap();
+        let conf2_before = std::fs::read(conf2.join("devices.conf")).unwrap();
+
+        let mut st2 = S {
+            conf: conf2.clone(),
+            legacy_titles_cache: Some(old_file2.clone()),
+            devices: vec![d_casa.clone(), d_loja.clone()],
+            pw: "senha1234".into(),
+            editing: Some(0),
+            ..Default::default()
+        };
+        let err_ren = apply_save_form(&mut st2, d_matriz.clone()).unwrap_err();
+        assert!(
+            err_ren.contains(&old_file2.display().to_string()),
+            "mensagem deve citar o caminho do cache antigo: {err_ren}"
+        );
+        assert_eq!(st2.devices[0], d_casa, "dispositivo não deve mudar quando renomeação é recusada");
+        assert_eq!(st2.editing, Some(0));
+        assert_eq!(std::fs::read(conf2.join("devices.conf")).unwrap(), conf2_before);
+        assert!(!conf2.join(format!("{TITLES_MIGRATED_MARKER}.parcial")).exists());
+
+        // Edição sem mudar o nome do arquivo de títulos funciona mesmo com cache ilegível
+        let d_casa_ip = dev("Casa", "10.0.0.99", 4);
+        apply_save_form(&mut st2, d_casa_ip.clone()).unwrap();
+        assert_eq!(st2.devices[0], d_casa_ip);
+
+        // Cache inexistente permite renomear
+        let conf_absent = rtsp::private_dir().unwrap();
+        save(&conf_absent, std::slice::from_ref(&d_casa), "senha1234").unwrap();
+        let mut st_absent = S {
+            conf: conf_absent.clone(),
+            legacy_titles_cache: Some(cache_parent.join("cache_inexistente")),
+            devices: vec![d_casa.clone()],
+            pw: "senha1234".into(),
+            editing: Some(0),
+            ..Default::default()
+        };
+        apply_save_form(&mut st_absent, d_matriz.clone()).unwrap();
+        assert_eq!(st_absent.devices[0], d_matriz);
+
+        // Se o arquivo de títulos já existe na pasta de configuração, renomear funciona e move
+        let conf_local = rtsp::private_dir().unwrap();
+        save(&conf_local, std::slice::from_ref(&d_casa), "senha1234").unwrap();
+        std::fs::write(rtsp::titles_path(&conf_local, &d_casa), "1|Local\n").unwrap();
+        let mut st_local = S {
+            conf: conf_local.clone(),
+            legacy_titles_cache: Some(old_file2.clone()),
+            devices: vec![d_casa.clone()],
+            pw: "senha1234".into(),
+            editing: Some(0),
+            ..Default::default()
+        };
+        apply_save_form(&mut st_local, d_matriz.clone()).unwrap();
+        assert_eq!(rtsp::load_titles(&conf_local, &d_matriz).get(&1).map(String::as_str), Some("Local"));
+
+        // Após tornar cache legível e migrar, renomear funciona e Matriz recebe os títulos
+        std::fs::remove_file(&old_file2).unwrap();
+        std::fs::create_dir_all(&old_file2).unwrap();
+        std::fs::write(rtsp::titles_path(&old_file2, &d_casa), "1|Portaria\n").unwrap();
+        std::fs::write(rtsp::titles_path(&old_file2, &d_loja), "1|Caixa\n").unwrap();
+
+        migrate_from(&conf2, &no_legacy, Some(&old_file2)).unwrap();
+        assert!(conf2.join(TITLES_MIGRATED_MARKER).exists());
+        st2.editing = Some(0);
+        apply_save_form(&mut st2, d_matriz.clone()).unwrap();
+        assert!(!rtsp::titles_path(&conf2, &d_casa).exists(), "Casa.titles renomeado não deve sobrar");
+        assert_eq!(rtsp::load_titles(&conf2, &d_matriz).get(&1).map(String::as_str), Some("Portaria"));
+        assert_eq!(rtsp::load_titles(&conf2, &d_loja).get(&1).map(String::as_str), Some("Caixa"));
+
+        let _ = std::fs::remove_dir_all(&conf_absent);
+        let _ = std::fs::remove_dir_all(&conf_local);
+
+        // 3) Importação substituindo a lista também registra nomes removidos e preserva mantidos
+        let conf3 = rtsp::private_dir().unwrap();
+        save(&conf3, &[d_casa.clone(), d_loja.clone()], "senha1234").unwrap();
+        let mut st3 = S {
+            conf: conf3.clone(),
+            devices: vec![d_casa.clone(), d_loja.clone()],
+            pw: "senha1234".into(),
+            pending_import: Some(vec![d_loja.clone()]),
+            ..Default::default()
+        };
+        commit_import(&mut st3).unwrap();
+        migrate_from(&conf3, &no_legacy, Some(&old_cache)).unwrap();
+        assert!(!rtsp::titles_path(&conf3, &d_casa).exists(), "Casa.titles removido por import não pode voltar");
+        assert_eq!(rtsp::load_titles(&conf3, &d_loja).get(&1).map(String::as_str), Some("Caixa"));
+
+        // 4) Falha ao registrar em .titles-migrated.parcial recusa exclusão e não altera nada
+        let conf4 = rtsp::private_dir().unwrap();
+        save(&conf4, &[d_casa.clone(), d_loja.clone()], "senha1234").unwrap();
+        let partial4 = conf4.join(format!("{TITLES_MIGRATED_MARKER}.parcial"));
+        std::fs::create_dir_all(&partial4).unwrap();
+        std::fs::write(partial4.join("trava"), b"x").unwrap();
+        let mut st4 = S {
+            conf: conf4.clone(),
+            devices: vec![d_casa.clone(), d_loja.clone()],
+            pw: "senha1234".into(),
+            ..Default::default()
+        };
+        request_delete_target(&mut st4, 0, "").unwrap();
+        assert!(confirm_delete(&mut st4, "").is_err());
+        assert_eq!(st4.devices.len(), 2, "dispositivo não deve ser excluído quando falha o registro");
+
+        // 5) Falha ao salvar desfaz registro em .titles-migrated.parcial
+        std::fs::remove_dir_all(&partial4).unwrap();
+        std::fs::remove_file(conf4.join("devices.conf")).unwrap();
+        std::fs::create_dir_all(conf4.join("devices.conf")).unwrap();
+        assert!(confirm_delete(&mut st4, "").is_err());
+        assert!(!partial4.exists(), "registro parcial deve ser desfeito se o salvamento falhar");
+
+        // 6) Não registra nome ainda usado por outro dispositivo que permanece no cadastro
+        let conf5 = rtsp::private_dir().unwrap();
+        let d_c1 = dev("Casa!", "10.0.0.1", 4);
+        let d_c2 = dev("Casa?", "10.0.0.2", 4);
+        save_write_raw(&conf5, &[d_c1.clone(), d_c2.clone()], "senha1234").unwrap();
+        let mut st5 = S {
+            conf: conf5.clone(),
+            devices: vec![d_c1.clone(), d_c2.clone()],
+            pw: "senha1234".into(),
+            ..Default::default()
+        };
+        request_delete_target(&mut st5, 0, "").unwrap();
+        confirm_delete(&mut st5, "").unwrap();
+        let partial5 = conf5.join(format!("{TITLES_MIGRATED_MARKER}.parcial"));
+        assert!(!partial5.exists(), "nome compartilhado com dispositivo restante não deve ser registrado");
+
+        let _ = std::fs::remove_dir_all(&conf);
+        let _ = std::fs::remove_dir_all(&conf2);
+        let _ = std::fs::remove_dir_all(&conf3);
+        let _ = std::fs::remove_dir_all(&conf4);
+        let _ = std::fs::remove_dir_all(&conf5);
+        let _ = std::fs::remove_dir_all(&cache_parent);
+    }
+
+    #[test]
+    fn origem_cifrada_migra_sem_registro_e_sem_aviso() {
+        let src_enc_dir = rtsp::private_dir().unwrap();
+        let src_plain_dir = rtsp::private_dir().unwrap();
+        let conf_enc = rtsp::private_dir().unwrap();
+        let conf_plain = rtsp::private_dir().unwrap();
+
+        let d_casa = dev("Casa", "10.0.0.1", 4);
+        save(&src_enc_dir, std::slice::from_ref(&d_casa), "senha1234").unwrap();
+        let enc_src = src_enc_dir.join("devices.conf");
+
+        // Origem já cifrada migra sem criar .legado-origem e sem gerar aviso
+        assert_eq!(migrate_from(&conf_enc, &enc_src, None).unwrap(), None);
+        assert!(conf_enc.join("devices.conf").is_file());
+        assert!(!conf_enc.join(LEGACY_ORIGIN_FILE).exists());
+        let kind_enc = classify_conf(read_conf(&conf_enc).unwrap()).unwrap();
+        assert!(matches!(kind_enc, ConfKind::Encrypted(_)));
+        let resolved_enc = resolve_legacy_plain_path(&conf_enc, &kind_enc, &enc_src).unwrap();
+        assert_eq!(resolved_enc, None);
+        let mut st_enc = S {
+            conf: conf_enc.clone(),
+            legacy_plain_path: resolved_enc,
+            ..Default::default()
+        };
+        complete_login(&mut st_enc, &kind_enc, "senha1234", "").unwrap();
+        assert_eq!(take_legacy_notice(&mut st_enc), None);
+
+        // Texto puro malformado também registra a origem
+        let conf_bad = rtsp::private_dir().unwrap();
+        let bad_src = src_plain_dir.join("malformado.conf");
+        std::fs::write(&bad_src, "# name|type|ip|user|pass|max_channels|rtsp_port|brand\nCasa|dvr\n").unwrap();
+        assert!(classify_conf(Some(std::fs::read_to_string(&bad_src).unwrap())).is_err());
+        assert!(migrate_from(&conf_bad, &bad_src, None).unwrap().is_some());
+        assert!(conf_bad.join(LEGACY_ORIGIN_FILE).is_file());
+        let _ = std::fs::remove_dir_all(&conf_bad);
+
+        // Origem em texto puro continua gravando registro e avisando
+        let plain_src = src_plain_dir.join("devices.conf");
+        std::fs::write(
+            &plain_src,
+            "# name|type|ip|user|pass|max_channels|rtsp_port|brand\nCasa|dvr|10.0.0.1|u|p|4|554|dahua\n",
+        )
+        .unwrap();
+        let plain_canon = std::fs::canonicalize(&plain_src).unwrap_or_else(|_| plain_src.clone());
+        assert_eq!(migrate_from(&conf_plain, &plain_src, None).unwrap(), Some(plain_canon.clone()));
+        assert!(conf_plain.join(LEGACY_ORIGIN_FILE).is_file());
+        let kind_plain = classify_conf(read_conf(&conf_plain).unwrap()).unwrap();
+        assert!(matches!(kind_plain, ConfKind::Legacy(_)));
+        let resolved_plain = resolve_legacy_plain_path(&conf_plain, &kind_plain, &plain_src).unwrap();
+        assert_eq!(resolved_plain, Some(plain_canon.clone()));
+
+        let _ = std::fs::remove_dir_all(&src_enc_dir);
+        let _ = std::fs::remove_dir_all(&src_plain_dir);
+        let _ = std::fs::remove_dir_all(&conf_enc);
+        let _ = std::fs::remove_dir_all(&conf_plain);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_simbolico_devices_conf_legado_avisa_alvo_e_preserva_texto_puro() {
+        let conf = rtsp::private_dir().unwrap();
+        let conf_err = rtsp::private_dir().unwrap();
+        let ext_dir = rtsp::private_dir().unwrap();
+        let leg_bytes = b"# name|type|ip|user|pass|max_channels|rtsp_port|brand\nCasa|dvr|10.0.0.1|u|p|4|554|dahua\n";
+
+        let target = ext_dir.join("legado_real.conf");
+        std::fs::write(&target, leg_bytes).unwrap();
+        let target_canon = std::fs::canonicalize(&target).unwrap();
+
+        let other = ext_dir.join("outro.conf");
+        std::fs::write(&other, leg_bytes).unwrap();
+        let prev_origin = ext_dir.join("anterior.conf");
+        std::fs::write(&prev_origin, leg_bytes).unwrap();
+
+        std::os::unix::fs::symlink(&target, conf.join("devices.conf")).unwrap();
+        write_legacy_origin(&conf, &prev_origin).unwrap();
+
+        // Abertura detecta link simbólico legado, grava .legado-origem com alvo canônico (prioridade)
+        let kind_leg = classify_conf(read_conf(&conf).unwrap()).unwrap();
+        assert!(matches!(kind_leg, ConfKind::Legacy(_)));
+        let resolved = resolve_legacy_plain_path(&conf, &kind_leg, &other).unwrap();
+        assert_eq!(resolved, Some(target_canon.clone()));
+        assert_eq!(read_legacy_origin(&conf).unwrap(), Some(target_canon.clone()));
+
+        // Falha ao gravar .legado-origem para link simbólico devolve Err
+        std::os::unix::fs::symlink(&target, conf_err.join("devices.conf")).unwrap();
+        std::fs::create_dir_all(conf_err.join(LEGACY_ORIGIN_FILE)).unwrap();
+        let kind_err = classify_conf(read_conf(&conf_err).unwrap()).unwrap();
+        assert!(resolve_legacy_plain_path(&conf_err, &kind_err, &other).is_err());
+
+        // Definir senha troca o link pelo arquivo cifrado e mantém o alvo intacto
+        let mut st = S {
+            conf: conf.clone(),
+            legacy_plain_path: resolved,
+            ..Default::default()
+        };
+        complete_login(&mut st, &kind_leg, "senha1234", "senha1234").unwrap();
+        assert!(!std::fs::symlink_metadata(conf.join("devices.conf")).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), leg_bytes, "alvo do link deve permanecer intacto");
+
+        // Reabrir com o cadastro já cifrado continua devolvendo o aviso com o caminho do alvo
+        let kind_enc = classify_conf(read_conf(&conf).unwrap()).unwrap();
+        assert!(matches!(kind_enc, ConfKind::Encrypted(_)));
+        let reopened = resolve_legacy_plain_path(&conf, &kind_enc, &other).unwrap();
+        assert_eq!(reopened, Some(target_canon.clone()));
+        st.legacy_plain_path = reopened;
+        assert_eq!(take_legacy_notice(&mut st), Some(target_canon));
+        assert!(conf.join(LEGACY_ORIGIN_FILE).exists());
+        remove_legacy_origin(&conf);
+        assert!(!conf.join(LEGACY_ORIGIN_FILE).exists());
+
+        let _ = std::fs::remove_dir_all(&conf);
+        let _ = std::fs::remove_dir_all(&conf_err);
+        let _ = std::fs::remove_dir_all(&ext_dir);
     }
 }

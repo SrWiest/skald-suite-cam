@@ -23,21 +23,62 @@ pub fn encrypt(plain: &str, pw: &str) -> Result<String, String> {
     Ok(B64.encode(out))
 }
 
-pub fn decrypt(text: &str, pw: &str) -> Result<String, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecryptError {
+    Format,
+    Auth,
+    Utf8,
+}
+
+impl std::fmt::Display for DecryptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Format | Self::Utf8 => f.write_str("Cadastro corrompido ou formato inválido"),
+            Self::Auth => f.write_str("Senha incorreta ou arquivo alterado"),
+        }
+    }
+}
+
+pub fn decrypt(text: &str, pw: &str) -> Result<String, DecryptError> {
     let t = text.trim();
     let t = t.strip_prefix("BKP:").unwrap_or(t);
-    let b = B64.decode(t).map_err(|e| e.to_string())?;
-    if b.len() < 29 { return Err("arquivo inválido".into()); }
-    let pt = key(pw, &b[..16]).decrypt(Nonce::from_slice(&b[16..28]), &b[28..]).map_err(|_| "senha incorreta".to_string())?;
-    String::from_utf8(pt).map_err(|e| e.to_string())
+    let b = B64.decode(t).map_err(|_| DecryptError::Format)?;
+    if b.len() < 44 { return Err(DecryptError::Format); }
+    let pt = key(pw, &b[..16]).decrypt(Nonce::from_slice(&b[16..28]), &b[28..]).map_err(|_| DecryptError::Auth)?;
+    String::from_utf8(pt).map_err(|_| DecryptError::Utf8)
 }
 
 #[cfg(test)]
 mod t {
+    use super::*;
+
     #[test]
     fn roundtrip() {
         let c = super::encrypt("a|b|c", "1234").unwrap();
         assert_eq!(super::decrypt(&c, "1234").unwrap(), "a|b|c");
         assert!(super::decrypt(&format!("BKP:{c}"), "x").is_err());
+    }
+
+    #[test]
+    fn m7_decrypt_distingue_formato_auth_e_utf8() {
+        assert_eq!(decrypt("@@@nao-e-base64@@@", "12345678"), Err(DecryptError::Format));
+        assert_eq!(decrypt(&B64.encode([0u8; 43]), "12345678"), Err(DecryptError::Format));
+
+        let c = encrypt("a|b|c", "12345678").unwrap();
+        assert_eq!(decrypt(&c, "errada12"), Err(DecryptError::Auth));
+        let mut raw = B64.decode(&c).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        assert_eq!(decrypt(&B64.encode(raw), "12345678"), Err(DecryptError::Auth));
+
+        let salt = [1u8; 16];
+        let iv = [2u8; 12];
+        let ct = key("12345678", &salt)
+            .encrypt(&Nonce::from(iv), &[0xffu8, 0xfe, 0xfd][..])
+            .unwrap();
+        let mut out = salt.to_vec();
+        out.extend_from_slice(&iv);
+        out.extend(ct);
+        assert_eq!(decrypt(&B64.encode(out), "12345678"), Err(DecryptError::Utf8));
     }
 }

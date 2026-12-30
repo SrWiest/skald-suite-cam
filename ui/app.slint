@@ -73,6 +73,7 @@ component Modal inherits Rectangle {
     callback close;
     background: #000000B0;
     TouchArea { clicked => { } }
+    FocusScope { focus-on-tab-navigation: false; key-pressed(e) => { if e.text == Key.Escape { root.close(); return accept; } reject } }
     Rectangle {
         width: min(root.w, root.width - 40px); height: min(box.preferred-height + 2px, root.height - 40px);
         background: T.surface; border-radius: 16px; border-width: 1px; border-color: T.line; clip: true;
@@ -158,13 +159,17 @@ export component MainWindow inherits Window {
     in property <[DiagRow]> d-rows;
     // playback
     in-out property <string> p-date; in-out property <string> p-time; in-out property <string> p-dur: "5";
+    // download
+    in-out property <bool> dl-active;
+    in-out property <int> dl-pct;
+    in-out property <string> dl-label;
     // ptz
     in property <string> z-info;
     in property <bool> z-ready;
     in property <bool> z-zoom;
     // prompt / confirm
-    in-out property <string> pr-kind; in-out property <string> pr-title; in-out property <string> pr-label; in-out property <string> pr-label2;
-    in-out property <bool> pr-secret: true; in-out property <string> pr-a; in-out property <string> pr-b;
+    in-out property <string> pr-kind; in-out property <string> pr-title; in-out property <string> pr-label0; in-out property <string> pr-label; in-out property <string> pr-label2;
+    in-out property <bool> pr-secret: true; in-out property <string> pr-cur; in-out property <string> pr-a; in-out property <string> pr-b;
     in-out property <string> cf-text;
     in-out property <string> im-text;
     in-out property <string> lg-a; in-out property <string> lg-b;
@@ -184,6 +189,7 @@ export component MainWindow inherits Window {
     callback live();
     callback open-playback();
     callback do-playback(bool);
+    callback download-cancel();
     callback open-ptz();
     callback ptz-move(float, float, float);
     callback ptz-stop();
@@ -259,7 +265,7 @@ export component MainWindow inherits Window {
                         background: i == root.sel ? #10B9811F : (ra.has-hover ? T.surface2 : transparent);
                         border-width: 1px; border-color: i == root.sel ? T.primary : transparent;
                         animate background { duration: 120ms; }
-                        ra := TouchArea { clicked => { root.sel = i; } double-clicked => { root.sel = i; root.open-device(); } }
+                        ra := TouchArea { clicked => { root.sel = i; fs.focus(); } double-clicked => { root.sel = i; root.open-device(); } }
                         HorizontalLayout { padding-left: 18px; padding-right: 18px; spacing: 16px;
                             Dot { level: d.level; y: (parent.height - self.height) / 2; }
                             Rectangle { width: 74px; y: 6px; height: 52px; border-radius: 6px; background: T.surface2; clip: true;
@@ -275,6 +281,16 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+            }
+        }
+        if root.dl-active: Rectangle {
+            height: 44px; border-radius: 10px; background: T.surface; border-width: 1px; border-color: T.primary;
+            HorizontalLayout { padding-left: 14px; padding-right: 10px; spacing: 12px;
+                Text { text: (root.dl-label != "" ? root.dl-label : "Baixando…") + " (" + root.dl-pct + "%)";
+                    color: T.text; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                Rectangle { height: 8px; y: (parent.height - self.height) / 2; border-radius: 4px; background: T.surface2; horizontal-stretch: 1; clip: true;
+                    Rectangle { x: 0; y: 0; height: 100%; width: parent.width * max(0, min(100, root.dl-pct)) / 100; border-radius: 4px; background: T.primary; } }
+                Btn { text: "Cancelar"; kind: "danger"; height: 30px; y: (parent.height - self.height) / 2; clicked => { root.download-cancel(); } }
             }
         }
         // barra
@@ -413,6 +429,7 @@ export component MainWindow inherits Window {
     }
 
     if modal == "prompt": Modal { title: root.pr-title; w: 380px; close => { root.close-modal(); }
+        if root.pr-label0 != "": Field { label: root.pr-label0; password: root.pr-secret; text <=> root.pr-cur; accepted => { root.prompt-ok(); } }
         Field { label: root.pr-label; password: root.pr-secret; text <=> root.pr-a; accepted => { root.prompt-ok(); } }
         if root.pr-label2 != "": Field { label: root.pr-label2; password: root.pr-secret; text <=> root.pr-b; accepted => { root.prompt-ok(); } }
         HorizontalLayout { spacing: 8px; alignment: end; Btn { text: "Cancelar"; clicked => { root.close-modal(); } } Btn { text: "OK"; kind: "primary"; clicked => { root.prompt-ok(); } } }
@@ -478,7 +495,9 @@ export component MainWindow inherits Window {
     changed page => { if self.page == "main" && self.modal == "" { fs.focus(); } }
 
     // atalhos: Ctrl+F busca, Ctrl+N novo, Enter abre, Esc fecha, Del exclui
+    // cobre a janela: com focus-on-click, engoliria o 1º clique depois de digitar num campo
     fs := FocusScope {
+        focus-on-click: false;
         init => { self.focus(); }
         key-pressed(e) => {
             if root.page == "grid" { if e.text == Key.Escape { root.player-close(); return accept; } return reject; }
