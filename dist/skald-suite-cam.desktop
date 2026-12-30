@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SKALD SUITE CAM
+Comment=Monitor de câmeras Skald
+Exec=skald-suite-cam
+Icon=skald-suite-cam
+Categories=AudioVideo;Video;Security;
+Terminal=false

@@ -1,0 +1,514 @@
+// SKALD SUITE CAM — tema Skald (esmeralda + âmbar sobre grafite)
+global T {
+    out property <color> bg: #0A0D12;
+    out property <color> surface: #141A22;
+    out property <color> surface2: #1E2630;
+    out property <color> line: #2A3441;
+    out property <color> primary: #10B981;
+    out property <color> on-primary: #071B14;
+    out property <color> amber: #F59E0B;
+    out property <color> danger: #E5484D;
+    out property <color> text: #F1F4F6;
+    out property <color> muted: #8B97A6;
+}
+
+export struct DeviceRow { name: string, typ: string, ip: string, brand: string, status: string, level: int, shown: bool, thumb: image, has-thumb: bool }
+export struct ChRow { label: string, on: bool, ptz: bool }
+export struct WallTile { title: string, img: image, has-img: bool, err: bool, last-ok: string }
+export struct DiagRow { ch: int, status: string }
+
+component Btn inherits Rectangle {
+    in property <string> text;
+    in property <string> kind: "ghost"; // primary | ghost | danger
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 38px;
+    min-width: t.preferred-width + 32px;
+    border-radius: 10px;
+    opacity: enabled ? 1 : 0.4;
+    background: kind == "primary" ? (ta.has-hover ? #34D399 : T.primary)
+              : kind == "danger" ? (ta.has-hover ? #F0686D : T.danger)
+              : (ta.has-hover ? T.line : T.surface2);
+    animate background { duration: 120ms; }
+    t := Text { text: root.text; color: root.kind == "primary" ? T.on-primary : T.text; font-size: 13px; font-weight: 600;
+        horizontal-alignment: center; vertical-alignment: center; }
+    ta := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } mouse-cursor: pointer; }
+}
+
+component Chips inherits HorizontalLayout {
+    in property <[string]> options;
+    in-out property <string> value;
+    spacing: 6px;
+    for o in options: Rectangle {
+        height: 34px; min-width: ct.preferred-width + 24px; border-radius: 17px;
+        background: o == root.value ? T.primary : T.surface2;
+        animate background { duration: 120ms; }
+        ct := Text { text: o; color: o == root.value ? T.on-primary : T.muted; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+        TouchArea { clicked => { root.value = o; } mouse-cursor: pointer; }
+    }
+}
+
+component Field inherits VerticalLayout {
+    in property <string> label;
+    in-out property <string> text;
+    in property <bool> password: false;
+    in property <string> hint;
+    callback accepted();
+    spacing: 4px;
+    Text { text: label; color: T.muted; font-size: 11px; font-weight: 600; }
+    Rectangle {
+        height: 38px; border-radius: 8px; background: T.bg;
+        border-width: 1px; border-color: ti.has-focus ? T.primary : T.line;
+        ti := TextInput { x: 12px; width: parent.width - 24px; height: parent.height; vertical-alignment: center;
+            text <=> root.text; color: T.text; font-size: 14px; input-type: root.password ? InputType.password : InputType.text;
+            selection-background-color: T.primary; selection-foreground-color: T.on-primary; single-line: true;
+            accepted => { root.accepted(); } }
+        if ti.text == "" && !ti.has-focus: Text { x: 12px; text: root.hint; color: T.muted; opacity: 0.5; font-size: 14px; vertical-alignment: center; height: parent.height; }
+    }
+}
+
+component Modal inherits Rectangle {
+    in property <string> title;
+    in property <length> w: 460px;
+    callback close;
+    background: #000000B0;
+    TouchArea { clicked => { } }
+    Rectangle {
+        width: min(root.w, root.width - 40px); height: min(box.preferred-height + 2px, root.height - 40px);
+        background: T.surface; border-radius: 16px; border-width: 1px; border-color: T.line; clip: true;
+        box := VerticalLayout {
+            padding: 22px; spacing: 14px;
+            HorizontalLayout {
+                Text { text: root.title; color: T.text; font-size: 18px; font-weight: 700; vertical-alignment: center; }
+                Rectangle { }
+                Rectangle { width: 28px; height: 28px; border-radius: 14px; background: xa.has-hover ? T.line : transparent;
+                    Text { text: "✕"; color: T.muted; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+                    xa := TouchArea { clicked => { root.close(); } mouse-cursor: pointer; } }
+            }
+            @children
+        }
+    }
+}
+
+component Dot inherits Rectangle {
+    in property <int> level; // 0 vermelho 1 âmbar 2 verde 3 neutro
+    width: 10px; height: 10px; border-radius: 5px;
+    background: level == 2 ? T.primary : level == 1 ? T.amber : level == 0 ? T.danger : T.muted;
+}
+
+component PadBtn inherits Rectangle {
+    in property <string> glyph;
+    in property <bool> enabled: true;
+    callback down; callback up;
+    width: 64px; height: 64px; border-radius: 16px; opacity: enabled ? 1 : 0.4;
+    background: ta.pressed ? T.primary : (ta.has-hover ? T.line : T.surface2);
+    Text { text: glyph; color: ta.pressed ? T.on-primary : T.text; font-size: 22px; horizontal-alignment: center; vertical-alignment: center; }
+    changed enabled => { if (!self.enabled) { root.up(); } }
+    ta := TouchArea { enabled: root.enabled; mouse-cursor: pointer;
+        changed pressed => { if (self.pressed) { root.down(); } else { root.up(); } } }
+}
+
+export component MainWindow inherits Window {
+    title: "SKALD SUITE CAM";
+    min-width: 900px; min-height: 560px; preferred-width: 1180px; preferred-height: 720px;
+    background: T.bg;
+    default-font-family: "Inter";
+
+    // ---- estado ----
+    in-out property <string> page: "login"; // login | main | wall
+    in-out property <string> modal: "";     // form | view | mosaic | diag | backup | playback | ptz | prompt | confirm
+    in property <[DeviceRow]> devices;
+    in-out property <int> sel: -1;
+    in-out property <string> stream: "Principal";
+    in-out property <string> filter;
+    in-out property <bool> search-req;
+    in-out property <image> video;
+    in-out property <bool> player-err;
+    in-out property <string> player-msg;
+    in-out property <[image]> grid-imgs;
+    in property <[string]> grid-titles;
+    in-out property <[bool]> grid-errs;
+    in-out property <[string]> grid-msgs;
+    in property <int> grid-cols: 1;
+    in property <int> grid-rows: 1;
+    in-out property <string> player-title;
+    in property <string> toast;
+    in property <bool> toast-on;
+    in property <bool> first-use;
+    in property <string> login-err;
+
+    // form
+    in-out property <string> f-title: "Novo dispositivo";
+    in-out property <string> f-name; in-out property <string> f-brand: "dahua"; in-out property <string> f-type: "dvr";
+    in-out property <string> f-ip: "192.168."; in-out property <string> f-user: "admin"; in-out property <string> f-pass;
+    in-out property <string> f-max: "32"; in-out property <string> f-port: "554";
+    // device view
+    in property <string> v-title;
+    in property <[ChRow]> v-ch;
+    in-out property <int> v-sel: 0;
+    // mosaic
+    in property <[ChRow]> m-ch;
+    // wall
+    in property <[WallTile]> wall;
+    in property <int> wall-cols: 1;
+    in property <int> wall-rows: 1;
+    // diag
+    in property <string> d-title;
+    in property <string> d-info;
+    in property <[DiagRow]> d-rows;
+    // playback
+    in-out property <string> p-date; in-out property <string> p-time; in-out property <string> p-dur: "5";
+    // ptz
+    in property <string> z-info;
+    in property <bool> z-ready;
+    in property <bool> z-zoom;
+    // prompt / confirm
+    in-out property <string> pr-kind; in-out property <string> pr-title; in-out property <string> pr-label; in-out property <string> pr-label2;
+    in-out property <bool> pr-secret: true; in-out property <string> pr-a; in-out property <string> pr-b;
+    in-out property <string> cf-text;
+    in-out property <string> im-text;
+    in-out property <string> lg-a; in-out property <string> lg-b;
+
+    callback login(string, string);
+    callback open-form(bool);
+    callback save-form();
+    callback request-delete();
+    callback delete-ok();
+    callback import-ok();
+    callback open-device();
+    callback open-mosaic();
+    callback open-web();
+    callback open-diag();
+    callback open-backup();
+    callback open-pass();
+    callback live();
+    callback open-playback();
+    callback do-playback(bool);
+    callback open-ptz();
+    callback ptz-move(float, float, float);
+    callback ptz-stop();
+    callback ptz-close();
+    callback rename();
+    callback mosaic-live();
+    callback mosaic-wall();
+    callback mosaic-toggle(int);
+    callback mosaic-clear();
+    callback export-bak();
+    callback import-bak();
+    callback prompt-ok();
+    callback close-wall();
+    callback close-modal();
+    callback filter-changed();
+    callback player-nav(int);
+    callback player-goto(int);
+    callback player-close();
+    callback player-fs();
+    callback player-info();
+    callback grid-retry(int);
+    callback diag-cancel();
+
+    Image { source: @image-url("assets/bg_yggdrasil.jpg"); width: 100%; height: 100%; image-fit: cover; opacity: 0.35; }
+    Rectangle { background: #0A0D12A0; }
+
+    // ================= LOGIN =================
+    if page == "login": Rectangle {
+        background: @radial-gradient(circle, #10B98122 0%, #0A0D12 70%);
+        VerticalLayout {
+            alignment: center; spacing: 18px; padding: 40px;
+            Image { source: @image-url("assets/ic_skald.png"); height: 96px; }
+            Text { text: "SKALD"; color: T.primary; font-size: 54px; font-weight: 900; horizontal-alignment: center; letter-spacing: 8px; }
+            Text { text: "SUITE CAM"; color: T.text; font-size: 20px; font-weight: 300; horizontal-alignment: center; letter-spacing: 10px; }
+            Rectangle { height: 8px; }
+            HorizontalLayout { alignment: center;
+                Rectangle { width: 340px; background: T.surface; border-radius: 16px; border-width: 1px; border-color: T.line;
+                    VerticalLayout { padding: 22px; spacing: 12px;
+                        Text { text: root.first-use ? "Primeiro uso: crie a senha de acesso" : "Senha de acesso"; color: T.muted; font-size: 13px; }
+                        Field { label: "SENHA"; password: true; text <=> root.lg-a; accepted => { root.login(root.lg-a, root.lg-b); } }
+                        if root.first-use: Field { label: "REPITA A SENHA"; password: true; text <=> root.lg-b; accepted => { root.login(root.lg-a, root.lg-b); } }
+                        if root.login-err != "": Text { text: root.login-err; color: T.danger; font-size: 12px; wrap: word-wrap; }
+                        Btn { text: root.first-use ? "Criar e entrar" : "Entrar"; kind: "primary"; clicked => { root.login(root.lg-a, root.lg-b); } }
+                    } } }
+        }
+    }
+
+    // ================= PRINCIPAL =================
+    if page == "main": VerticalLayout {
+        padding: 24px; spacing: 18px;
+        HorizontalLayout { spacing: 12px; alignment: start;
+            Image { source: @image-url("assets/ic_skald.png"); height: 40px; width: 40px; }
+            Text { text: "SKALD"; color: T.primary; font-size: 26px; font-weight: 900; letter-spacing: 4px; vertical-alignment: center; }
+            Text { text: "SUITE CAM"; color: T.text; font-size: 14px; font-weight: 300; letter-spacing: 5px; vertical-alignment: center; }
+            Rectangle { }
+            Rectangle { width: 200px; height: 32px; border-radius: 16px; background: T.surface; border-width: 1px; border-color: fi.has-focus ? T.primary : T.line;
+                fi := TextInput { x: 14px; width: parent.width - 28px; height: parent.height; vertical-alignment: center; text <=> root.filter; edited => { root.filter-changed(); }
+                    enabled: root.modal == "";
+                    key-pressed(e) => { if e.text == Key.Escape { root.filter = ""; root.filter-changed(); fs.focus(); return accept; } reject } color: T.text; font-size: 13px; single-line: true; }
+                if fi.text == "" && !fi.has-focus: Text { x: 14px; text: "Buscar…"; color: T.muted; opacity: 0.6; font-size: 13px; vertical-alignment: center; height: parent.height; } }
+            Text { text: "Stream"; color: T.muted; font-size: 12px; vertical-alignment: center; }
+            Chips { options: ["Substream", "Principal"]; value <=> root.stream; }
+        }
+        if root.search-req: Rectangle { height: 0px; init => { fi.focus(); root.search-req = false; } }
+        // lista
+        Rectangle { background: T.surface; border-radius: 16px; border-width: 1px; border-color: T.line; clip: true;
+            if root.devices.length == 0: Text { text: "Nenhum dispositivo. Clique em  + Novo  para começar."; color: T.muted; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+            Flickable { content-height: lv.preferred-height;
+                lv := VerticalLayout { padding: 10px; spacing: 6px; alignment: start;
+                    for d[i] in root.devices: Rectangle {
+                        visible: d.shown;
+                        height: d.shown ? 64px : 0px; border-radius: 12px;
+                        background: i == root.sel ? #10B9811F : (ra.has-hover ? T.surface2 : transparent);
+                        border-width: 1px; border-color: i == root.sel ? T.primary : transparent;
+                        animate background { duration: 120ms; }
+                        ra := TouchArea { clicked => { root.sel = i; } double-clicked => { root.sel = i; root.open-device(); } }
+                        HorizontalLayout { padding-left: 18px; padding-right: 18px; spacing: 16px;
+                            Dot { level: d.level; y: (parent.height - self.height) / 2; }
+                            Rectangle { width: 74px; y: 6px; height: 52px; border-radius: 6px; background: T.surface2; clip: true;
+                                if d.has-thumb: Image { source: d.thumb; width: 100%; height: 100%; image-fit: cover; } }
+                            VerticalLayout { alignment: center; spacing: 3px; horizontal-stretch: 2;
+                                Text { text: d.name; color: T.text; font-size: 15px; font-weight: 700; overflow: elide; }
+                                Text { text: d.ip; color: T.muted; font-size: 12px; } }
+                            Rectangle { width: 70px; Rectangle { height: 24px; border-radius: 12px; background: T.surface2;
+                                Text { text: d.typ; color: T.amber; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } } }
+                            Text { text: d.brand; color: T.muted; font-size: 12px; width: 90px; vertical-alignment: center; }
+                            Text { text: d.status; width: 80px; horizontal-alignment: right; vertical-alignment: center; font-size: 14px; font-weight: 700;
+                                color: d.level == 2 ? T.primary : d.level == 1 ? T.amber : d.level == 0 ? T.danger : T.muted; }
+                        }
+                    }
+                }
+            }
+        }
+        // barra
+        HorizontalLayout { spacing: 8px;
+            Btn { text: "Abrir"; kind: "primary"; enabled: root.sel >= 0; clicked => { root.open-device(); } }
+            Btn { text: "Mosaico / Mural"; clicked => { root.open-mosaic(); } }
+            Btn { text: "Painel Web"; enabled: root.sel >= 0; clicked => { root.open-web(); } }
+            Btn { text: "Diagnóstico"; enabled: root.sel >= 0; clicked => { root.open-diag(); } }
+            Rectangle { }
+            Btn { text: "+ Novo"; clicked => { root.open-form(false); } }
+            Btn { text: "Editar"; enabled: root.sel >= 0; clicked => { root.open-form(true); } }
+            Btn { text: "Excluir"; kind: "danger"; enabled: root.sel >= 0; clicked => { root.request-delete(); } }
+            Btn { text: "Backup"; clicked => { root.open-backup(); } }
+            Btn { text: "Senha"; clicked => { root.open-pass(); } }
+        }
+    }
+
+    // ================= MURAL =================
+    if page == "wall": Rectangle {
+        background: #000000;
+        for t[i] in root.wall: Rectangle {
+            property <length> cw: root.width / root.wall-cols;
+            property <length> ch: (root.height - 44px) / root.wall-rows;
+            x: mod(i, root.wall-cols) * cw; y: 44px + floor(i / root.wall-cols) * ch; width: cw; height: ch;
+            Rectangle { x: 3px; y: 3px; width: parent.width - 6px; height: parent.height - 6px; background: T.surface; border-radius: 10px; clip: true;
+                if t.has-img: Image { source: t.img; image-fit: cover; width: parent.width; height: parent.height; }
+                if !t.has-img: Text { text: t.err ? "Sem imagem" : "Carregando…"; color: t.err ? T.danger : T.muted; font-size: 14px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                Rectangle { x: 8px; y: 8px; height: 22px; width: lt.preferred-width + 16px; border-radius: 6px; background: #000000A0;
+                    lt := Text { text: t.title; color: T.text; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; } }
+                if t.err && t.has-img: Rectangle { x: parent.width - err_t.preferred-width - 24px; y: 8px; width: err_t.preferred-width + 16px; height: 22px; border-radius: 6px; background: T.danger;
+                    err_t := Text { text: t.last-ok != "" ? "Sem imagem · antiga (" + t.last-ok + ")" : "Sem imagem"; color: white; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } }
+                if !t.err && t.has-img && t.last-ok != "": Rectangle { x: parent.width - ok_t.preferred-width - 24px; y: 8px; width: ok_t.preferred-width + 16px; height: 22px; border-radius: 6px; background: #000000A0;
+                    ok_t := Text { text: t.last-ok; color: T.muted; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; } }
+            }
+        }
+        Rectangle { y: 0; height: 44px; background: T.bg;
+            HorizontalLayout { padding: 6px; padding-left: 14px; spacing: 10px;
+                Text { text: "SKALD SUITE CAM — Mural"; color: T.primary; font-weight: 700; font-size: 14px; vertical-alignment: center; }
+                Rectangle { }
+                Btn { text: "Fechar mural"; height: 32px; clicked => { root.close-wall(); } } } }
+    }
+
+    // ================= MODAIS =================
+    if modal == "form": Modal { title: root.f-title; close => { root.close-modal(); }
+        Field { label: "NOME"; text <=> root.f-name; accepted => { root.save-form(); } }
+        VerticalLayout { spacing: 4px; Text { text: "MARCA"; color: T.muted; font-size: 11px; font-weight: 600; } Chips { options: ["dahua", "intelbras", "hikvision"]; value <=> root.f-brand; } }
+        VerticalLayout { spacing: 4px; Text { text: "TIPO"; color: T.muted; font-size: 11px; font-weight: 600; } Chips { options: ["dvr", "nvr", "cam"]; value <=> root.f-type; } }
+        Field { label: "IP"; text <=> root.f-ip; accepted => { root.save-form(); } }
+        HorizontalLayout { spacing: 10px; Field { label: "USUÁRIO"; text <=> root.f-user; accepted => { root.save-form(); } } Field { label: "SENHA"; password: true; text <=> root.f-pass; accepted => { root.save-form(); } } }
+        HorizontalLayout { spacing: 10px; Field { label: "CANAIS MÁX"; text <=> root.f-max; accepted => { root.save-form(); } } Field { label: "PORTA RTSP"; text <=> root.f-port; accepted => { root.save-form(); } } }
+        HorizontalLayout { spacing: 8px; alignment: end; Btn { text: "Cancelar"; clicked => { root.close-modal(); } } Btn { text: "Salvar"; kind: "primary"; clicked => { root.save-form(); } } }
+    }
+
+    if modal == "view": Modal { title: root.v-title; w: 520px; close => { root.close-modal(); }
+        Rectangle { height: 300px; background: T.bg; border-radius: 10px; clip: true;
+            Flickable { content-height: vl.preferred-height;
+                vl := VerticalLayout { padding: 6px; spacing: 3px; alignment: start;
+                    for c[i] in root.v-ch: Rectangle { height: 34px; border-radius: 8px; background: i == root.v-sel ? #10B98126 : (va.has-hover ? T.surface2 : transparent);
+                        Text { x: 12px; text: c.label; color: i == root.v-sel ? T.primary : T.text; font-size: 13px; vertical-alignment: center; height: parent.height; }
+                        va := TouchArea { clicked => { root.v-sel = i; } double-clicked => { root.v-sel = i; root.live(); } } } } } }
+        HorizontalLayout { spacing: 8px;
+            Btn { text: "Live"; kind: "primary"; clicked => { root.live(); } }
+            Btn { text: "Playback"; clicked => { root.open-playback(); } }
+            Btn { text: "PTZ"; enabled: root.v-sel >= 0 && root.v-sel < root.v-ch.length && root.v-ch[root.v-sel].ptz; clicked => { root.open-ptz(); } }
+            Btn { text: "Renomear"; clicked => { root.rename(); } }
+            Rectangle { }
+            Btn { text: "Voltar"; clicked => { root.close-modal(); } } }
+    }
+
+    if modal == "mosaic": Modal { title: "Mosaico / Mural"; w: 560px; close => { root.close-modal(); }
+        Text { text: "Marque as câmeras (clique para alternar)."; color: T.muted; font-size: 12px; }
+        Rectangle { height: 300px; background: T.bg; border-radius: 10px; clip: true;
+            Flickable { content-height: ml.preferred-height;
+                ml := VerticalLayout { padding: 6px; spacing: 3px; alignment: start;
+                    for c[i] in root.m-ch: Rectangle { height: 32px; border-radius: 8px; background: c.on ? #10B98126 : (ma.has-hover ? T.surface2 : transparent);
+                        HorizontalLayout { padding-left: 12px; spacing: 10px;
+                            Rectangle { width: 16px; height: 16px; y: (parent.height - self.height) / 2; border-radius: 4px; border-width: 1px; border-color: c.on ? T.primary : T.muted; background: c.on ? T.primary : transparent;
+                                Text { text: c.on ? "✓" : ""; color: T.on-primary; font-size: 11px; font-weight: 900; horizontal-alignment: center; vertical-alignment: center; } }
+                            Text { text: c.label; color: T.text; font-size: 13px; vertical-alignment: center; } }
+                        ma := TouchArea { clicked => { root.mosaic-toggle(i); } } } } } }
+        HorizontalLayout { spacing: 8px;
+            Btn { text: "Limpar"; clicked => { root.mosaic-clear(); } }
+            Rectangle { }
+            Btn { text: "Mosaico Live (pesado)"; clicked => { root.mosaic-live(); } }
+            Btn { text: "Mural (leve)"; kind: "primary"; clicked => { root.mosaic-wall(); } } }
+    }
+
+    if modal == "diag": Modal { title: root.d-title; w: 460px; close => { root.diag-cancel(); root.close-modal(); }
+        Text { text: root.d-info; color: T.muted; font-size: 12px; }
+        Rectangle { height: 320px; background: T.bg; border-radius: 10px; clip: true;
+            Flickable { content-height: dl.preferred-height;
+                dl := VerticalLayout { padding: 6px; spacing: 2px; alignment: start;
+                    for r in root.d-rows: Rectangle { height: 30px;
+                        HorizontalLayout { padding-left: 12px; padding-right: 12px;
+                            Text { text: "Canal " + r.ch; color: T.text; font-size: 13px; vertical-alignment: center; }
+                            Rectangle { }
+                            Text { text: r.status; font-size: 12px; font-weight: 700; vertical-alignment: center;
+                                color: r.status == "ONLINE" ? T.primary : r.status == "OFFLINE" ? T.danger : T.muted; } } } } } }
+        HorizontalLayout { alignment: end; Btn { text: "Fechar"; clicked => { root.diag-cancel(); root.close-modal(); } } }
+    }
+
+    if modal == "backup": Modal { title: "Backup"; close => { root.close-modal(); }
+        Text { text: "Arquivo .bak criptografado com a sua senha de acesso."; color: T.muted; font-size: 12px; wrap: word-wrap; }
+        Btn { text: "Exportar configuração (.bak)"; kind: "primary"; clicked => { root.export-bak(); } }
+        Btn { text: "Importar configuração (.bak)"; clicked => { root.import-bak(); } }
+    }
+
+    if modal == "playback": Modal { title: "Playback"; close => { root.modal = "view"; }
+        HorizontalLayout { spacing: 10px; Field { label: "DATA (AAAA-MM-DD)"; text <=> root.p-date; accepted => { root.do-playback(false); } } Field { label: "HORA (HH:MM)"; text <=> root.p-time; accepted => { root.do-playback(false); } } }
+        Field { label: "DURAÇÃO (MINUTOS)"; text <=> root.p-dur; accepted => { root.do-playback(false); } }
+        HorizontalLayout { spacing: 8px; alignment: end;
+            Btn { text: "Cancelar"; clicked => { root.modal = "view"; } }
+            Btn { text: "Baixar MP4"; clicked => { root.do-playback(true); } }
+            Btn { text: "Reproduzir"; kind: "primary"; clicked => { root.do-playback(false); } } }
+    }
+
+    if modal == "ptz": Modal { title: "PTZ"; w: 340px; close => { root.ptz-close(); }
+        Rectangle { init => { ptz_fs.focus(); } height: 0px; }
+        ptz_fs := FocusScope {
+            changed has-focus => { if (!self.has-focus) { root.ptz-stop(); } }
+        }
+        Text { text: root.z-info; color: T.muted; font-size: 12px; wrap: word-wrap; }
+        HorizontalLayout { alignment: center;
+            GridLayout { spacing: 8px;
+                Row { Rectangle { width: 64px; height: 64px; } PadBtn { glyph: "▲"; enabled: root.z-ready; down => { root.ptz-move(0, 0.5, 0); } up => { root.ptz-stop(); } } Rectangle { } }
+                Row { PadBtn { glyph: "◀"; enabled: root.z-ready; down => { root.ptz-move(-0.5, 0, 0); } up => { root.ptz-stop(); } }
+                      Rectangle { width: 64px; height: 64px; border-radius: 32px; background: T.bg; }
+                      PadBtn { glyph: "▶"; enabled: root.z-ready; down => { root.ptz-move(0.5, 0, 0); } up => { root.ptz-stop(); } } }
+                Row { Rectangle { } PadBtn { glyph: "▼"; enabled: root.z-ready; down => { root.ptz-move(0, -0.5, 0); } up => { root.ptz-stop(); } } Rectangle { } }
+            } }
+        if root.z-zoom: HorizontalLayout { spacing: 8px; alignment: center;
+            PadBtn { glyph: "－"; enabled: root.z-ready; down => { root.ptz-move(0, 0, -0.5); } up => { root.ptz-stop(); } }
+            PadBtn { glyph: "＋"; enabled: root.z-ready; down => { root.ptz-move(0, 0, 0.5); } up => { root.ptz-stop(); } }
+        }
+        HorizontalLayout { alignment: end; Btn { text: "Voltar"; clicked => { root.ptz-close(); } } }
+    }
+
+    if modal == "prompt": Modal { title: root.pr-title; w: 380px; close => { root.close-modal(); }
+        Field { label: root.pr-label; password: root.pr-secret; text <=> root.pr-a; accepted => { root.prompt-ok(); } }
+        if root.pr-label2 != "": Field { label: root.pr-label2; password: root.pr-secret; text <=> root.pr-b; accepted => { root.prompt-ok(); } }
+        HorizontalLayout { spacing: 8px; alignment: end; Btn { text: "Cancelar"; clicked => { root.close-modal(); } } Btn { text: "OK"; kind: "primary"; clicked => { root.prompt-ok(); } } }
+    }
+
+    if modal == "confirm": Modal { title: "Confirmar"; w: 380px; close => { root.close-modal(); }
+        Text { text: root.cf-text; color: T.text; font-size: 14px; wrap: word-wrap; }
+        HorizontalLayout { spacing: 8px; alignment: end; Btn { text: "Cancelar"; clicked => { root.close-modal(); } } Btn { text: "Confirmar"; kind: "danger"; clicked => { root.delete-ok(); } } }
+    }
+
+    if modal == "import_confirm": Modal { title: "Confirmar importação"; w: 420px; close => { root.close-modal(); }
+        Text { text: root.im-text; color: T.text; font-size: 14px; wrap: word-wrap; }
+        HorizontalLayout { spacing: 8px; alignment: end; Btn { text: "Cancelar"; clicked => { root.close-modal(); } } Btn { text: "Substituir lista"; kind: "danger"; clicked => { root.import-ok(); } } }
+    }
+
+    // ================= MOSAICO (libmpv embutido, 1 mpv por célula) =================
+    if page == "grid": Rectangle {
+        background: #000000;
+        Rectangle { init => { fs.focus(); } height: 0px; }
+        for title[k] in root.grid-titles: Rectangle {
+            property <length> cw: root.width / root.grid-cols;
+            property <length> ch: (root.height - 52px) / root.grid-rows;
+            x: mod(k, root.grid-cols) * cw; y: 52px + floor(k / root.grid-cols) * ch; width: cw; height: ch;
+            if k < root.grid-imgs.length && (! (k < root.grid-errs.length && root.grid-errs[k])): Image { source: root.grid-imgs[k]; width: 100%; height: 100%; image-fit: contain; }
+            if k < root.grid-errs.length && root.grid-errs[k]: VerticalLayout { alignment: center; spacing: 8px;
+                Text { text: k < root.grid-msgs.length && root.grid-msgs[k] != "" ? root.grid-msgs[k] : "Sem imagem"; color: T.danger; font-size: 14px; font-weight: 700; horizontal-alignment: center; }
+                HorizontalLayout { alignment: center; Btn { text: "Tentar novamente"; clicked => { root.grid-retry(k); } } }
+            }
+            if !(k < root.grid-errs.length && root.grid-errs[k]) && k < root.grid-msgs.length && root.grid-msgs[k] != "": Text {
+                text: root.grid-msgs[k]; color: T.muted; font-size: 13px; horizontal-alignment: center; vertical-alignment: center;
+            }
+            Text { x: 8px; y: 6px; text: title; color: #F1F4F6; font-size: 13px; font-weight: 700; }
+        }
+        Rectangle { y: 0px; height: 52px; background: #0A0D12;
+            HorizontalLayout { padding: 8px; spacing: 8px;
+                Text { text: "Mosaico — Esc volta"; color: T.text; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+                Rectangle { }
+                Btn { text: "Voltar"; kind: "primary"; clicked => { root.player-close(); } }
+            } }
+    }
+
+    // ================= PLAYER (libmpv embutido) =================
+    if page == "player": Rectangle {
+        background: #000000;
+        Image { source: root.video; width: 100%; height: 100%; image-fit: contain; }
+        if root.player-err: Rectangle { width: 220px; height: 42px; border-radius: 10px; background: T.danger;
+            Text { text: root.player-msg != "" ? root.player-msg : "Sem imagem"; color: white; font-size: 15px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } }
+        if !root.player-err && root.player-msg != "": Text { text: root.player-msg; color: T.muted; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+        Rectangle { init => { fs.focus(); } height: 0px; }
+        Rectangle { y: 0px; height: 52px; background: #0A0D12CC;
+            HorizontalLayout { padding: 8px; spacing: 8px;
+                Btn { text: "◀"; clicked => { root.player-nav(-1); } }
+                Btn { text: "▶"; clicked => { root.player-nav(1); } }
+                Text { text: root.player-title; color: T.text; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+                Rectangle { }
+                Text { text: "← → troca · 1-9 pula · F tela cheia · Esc volta"; color: T.muted; font-size: 12px; vertical-alignment: center; }
+                Btn { text: "Tela cheia"; clicked => { root.player-fs(); } }
+                Btn { text: "Voltar"; kind: "primary"; clicked => { root.player-close(); } }
+            } }
+    }
+
+    changed modal => { if self.page == "main" && self.modal == "" { fs.focus(); } }
+    changed page => { if self.page == "main" && self.modal == "" { fs.focus(); } }
+
+    // atalhos: Ctrl+F busca, Ctrl+N novo, Enter abre, Esc fecha, Del exclui
+    fs := FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if root.page == "grid" { if e.text == Key.Escape { root.player-close(); return accept; } return reject; }
+            if root.page == "player" {
+                if e.text == Key.Escape { root.player-close(); return accept; }
+                if e.text == Key.LeftArrow || e.text == Key.PageUp { root.player-nav(-1); return accept; }
+                if e.text == Key.RightArrow || e.text == Key.PageDown { root.player-nav(1); return accept; }
+                if e.text == "f" { root.player-fs(); return accept; }
+                if e.text == "i" { root.player-info(); return accept; }
+                if e.text >= "1" && e.text <= "9" { root.player-goto(e.text.to-float() - 1); return accept; }
+                return reject;
+            }
+            if e.text == Key.Escape {
+                if root.modal == "ptz" { root.ptz-close(); return accept; }
+                if root.modal == "diag" { root.diag-cancel(); root.close-modal(); return accept; }
+                if root.modal != "" { root.close-modal(); } else if root.page == "wall" { root.close-wall(); }
+                return accept;
+            }
+            if root.page != "main" || root.modal != "" { return reject; }
+            if e.modifiers.control && e.text == "f" { root.search-req = true; return accept; }
+            if e.modifiers.control && e.text == "n" { root.open-form(false); return accept; }
+            if e.text == Key.Return && root.sel >= 0 { root.open-device(); return accept; }
+            if e.text == Key.Delete && root.sel >= 0 { root.request-delete(); return accept; }
+            reject
+        }
+    }
+
+    // toast
+    if toast-on: Rectangle { y: root.height - 70px; x: (root.width - self.width) / 2; width: min(tt.preferred-width + 40px, root.width - 40px); height: 42px;
+        background: T.surface2; border-radius: 21px; border-width: 1px; border-color: T.primary;
+        tt := Text { text: root.toast; color: T.text; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; } }
+}
+
