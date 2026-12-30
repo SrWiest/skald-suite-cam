@@ -1,4 +1,10 @@
-# skald-suite-cam
+<p align="center"><img src="docs/banner.png" alt="skald-suite-cam" width="100%"></p>
+
+<p align="center">
+
+![Rust](https://img.shields.io/badge/Rust-0f8a6a?style=flat-square) ![Slint](https://img.shields.io/badge/Slint-0f8a6a?style=flat-square) ![Linux](https://img.shields.io/badge/Linux-0f8a6a?style=flat-square) ![licença MIT](https://img.shields.io/badge/licença_MIT-f2bd45?style=flat-square)
+
+</p>
 
 ## Descrição
 
