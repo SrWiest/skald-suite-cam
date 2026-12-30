@@ -766,6 +766,7 @@ fn resolve_legacy_plain_path(conf: &Path, kind: &ConfKind, cwd_legacy: &Path) ->
             && let (Ok(leg_bytes), Ok(dst_bytes)) = (std::fs::read(&leg), std::fs::read(&dst_path))
             && leg_bytes == dst_bytes
         {
+            write_legacy_origin(conf, &leg)?;
             return Ok(Some(leg));
         }
     }
@@ -783,6 +784,35 @@ fn take_legacy_notice(s: &mut S) -> Option<PathBuf> {
     }
 }
 
+fn is_titles_migration_pending(conf: &Path, cache_old: &Path, dev: &Device) -> Result<bool, String> {
+    let conf_path = rtsp::titles_path(conf, dev);
+    match std::fs::symlink_metadata(&conf_path) {
+        Ok(m) if m.is_file() || m.file_type().is_symlink() => return Ok(false),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("erro ao verificar arquivo de títulos: {e}")),
+    }
+    let marker = conf.join(TITLES_MIGRATED_MARKER);
+    match std::fs::symlink_metadata(&marker) {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("erro ao verificar migração de títulos: {e}")),
+    }
+    let Some(fname) = conf_path.file_name() else {
+        return Ok(false);
+    };
+    let partial_path = conf.join(format!("{TITLES_MIGRATED_MARKER}.parcial"));
+    let done = read_partial_migrated(&partial_path)?;
+    if done.contains(&encode_partial_name(fname)) {
+        return Ok(false);
+    }
+    let cache_old_path = cache_old.join(fname);
+    match std::fs::symlink_metadata(&cache_old_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(_) | Err(_) => Ok(true),
+    }
+}
+
 fn check_rename_titles_migration(
     conf: &Path,
     cache_old: &Path,
@@ -792,35 +822,13 @@ fn check_rename_titles_migration(
     if cand.iter().any(|r| is_same_titles_target(conf, r, old_dev)) {
         return Ok(());
     }
-    let conf_old_path = rtsp::titles_path(conf, old_dev);
-    match std::fs::symlink_metadata(&conf_old_path) {
-        Ok(m) if m.is_file() || m.file_type().is_symlink() => return Ok(()),
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("erro ao verificar arquivo de títulos: {e}")),
-    }
-    let marker = conf.join(TITLES_MIGRATED_MARKER);
-    match std::fs::symlink_metadata(&marker) {
-        Ok(_) => return Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("erro ao verificar migração de títulos: {e}")),
-    }
-    let Some(fname) = conf_old_path.file_name() else {
-        return Ok(());
-    };
-    let partial_path = conf.join(format!("{TITLES_MIGRATED_MARKER}.parcial"));
-    let done = read_partial_migrated(&partial_path)?;
-    if done.contains(&encode_partial_name(fname)) {
-        return Ok(());
-    }
-    let cache_old_path = cache_old.join(fname);
-    match std::fs::symlink_metadata(&cache_old_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Ok(_) | Err(_) => Err(format!(
+    if is_titles_migration_pending(conf, cache_old, old_dev)? {
+        return Err(format!(
             "Não é possível renomear antes de concluir a migração de títulos em {}. Corrija o acesso à pasta antiga (ou remova-a) e reabra o programa.",
             cache_old.display()
-        )),
+        ));
     }
+    Ok(())
 }
 
 struct PartialTitlesGuard {
@@ -907,7 +915,7 @@ pub(crate) fn migrate_from(conf: &Path, legacy_src: &Path, cache_old: Option<&Pa
                 legacy_src.display()
             )
         })?;
-        if !matches!(classify_conf(Some(text.to_string())), Ok(ConfKind::Encrypted(_))) {
+        if !crypto::is_valid_envelope(text) {
             let origin = std::fs::canonicalize(legacy_src).unwrap_or_else(|_| legacy_src.to_path_buf());
             write_legacy_origin(conf, &origin)?;
             match copy_exclusive_bytes_no_replace_with(&bytes, &dst, conf, |a, b| std::fs::hard_link(a, b)) {
@@ -1502,6 +1510,14 @@ fn save_channel_title(s: &S, idx: usize, ch: u32, title: &str) -> Result<(), Str
         return Err(format!(
             "Os títulos são compartilhados com \"{}\"; é preciso renomear um dos dispositivos",
             other.name
+        ));
+    }
+    if let Some(cache_old) = s.legacy_titles_cache.as_deref()
+        && is_titles_migration_pending(&s.conf, cache_old, d)?
+    {
+        return Err(format!(
+            "Não é possível editar títulos antes de concluir a migração de títulos em {}. Corrija o acesso à pasta antiga (ou remova-a) e reabra o programa.",
+            cache_old.display()
         ));
     }
     rtsp::save_title(&s.conf, d, ch, title).map_err(|e| format!("Erro ao salvar título: {e}"))
@@ -4576,7 +4592,8 @@ mod t {
         assert_eq!(resolve_legacy_plain_path(&conf, &kind_enc, &other_path).unwrap(), None);
         assert!(!conf.join(LEGACY_ORIGIN_FILE).exists());
 
-        // 7) Sem registro (versão anterior): só deduz pela pasta atual se os bytes forem iguais
+        // 7) Sem registro (versão anterior): só deduz pela pasta atual se os bytes forem iguais,
+        //    grava o registro e sobrevive a cifrar e reabrir de outra pasta
         let conf_old = rtsp::private_dir().unwrap();
         std::fs::write(conf_old.join("devices.conf"), leg_a).unwrap();
         let kind_old = classify_conf(read_conf(&conf_old).unwrap()).unwrap();
@@ -4585,11 +4602,26 @@ mod t {
             None,
             "bytes diferentes não devem deduzir origem"
         );
+        assert!(!conf_old.join(LEGACY_ORIGIN_FILE).exists());
         assert_eq!(
             resolve_legacy_plain_path(&conf_old, &kind_old, &orig_path).unwrap(),
             Some(orig_canon.clone()),
             "bytes iguais devem deduzir origem"
         );
+        assert!(conf_old.join(LEGACY_ORIGIN_FILE).is_file(), "resolver cópia idêntica deve criar registro");
+        let mut st_old = S {
+            conf: conf_old.clone(),
+            ..Default::default()
+        };
+        complete_login(&mut st_old, &kind_old, "senha1234", "senha1234").unwrap();
+        let kind_old_enc = classify_conf(read_conf(&conf_old).unwrap()).unwrap();
+        assert!(matches!(kind_old_enc, ConfKind::Encrypted(_)));
+        assert_eq!(
+            resolve_legacy_plain_path(&conf_old, &kind_old_enc, &other_path).unwrap(),
+            Some(orig_canon.clone()),
+            "após cifrar e reabrir de outra pasta, origem ainda deve ser devolvida"
+        );
+        remove_legacy_origin(&conf_old);
 
         // 8) Erro de leitura no registro (ex: diretório) devolve Err
         std::fs::create_dir_all(conf_old.join(LEGACY_ORIGIN_FILE)).unwrap();
@@ -4873,6 +4905,28 @@ mod t {
         complete_login(&mut st_enc, &kind_enc, "senha1234", "").unwrap();
         assert_eq!(take_legacy_notice(&mut st_enc), None);
 
+        // BKP: envelope cifrado também migra sem criar .legado-origem
+        let conf_bkp = rtsp::private_dir().unwrap();
+        let bkp_src = src_enc_dir.join("backup.bak");
+        export_backup(&src_enc_dir, std::slice::from_ref(&d_casa), "senha1234", &bkp_src).unwrap();
+        assert_eq!(migrate_from(&conf_bkp, &bkp_src, None).unwrap(), None);
+        assert!(conf_bkp.join("devices.conf").is_file());
+        assert!(!conf_bkp.join(LEGACY_ORIGIN_FILE).exists());
+        let _ = std::fs::remove_dir_all(&conf_bkp);
+
+        // Registros separados por "|" sem cabeçalho gravam o registro mesmo sendo classificados como Encrypted
+        let conf_nohdr = rtsp::private_dir().unwrap();
+        let nohdr_src = src_plain_dir.join("sem_cabecalho.conf");
+        std::fs::write(&nohdr_src, "Casa|dvr|10.0.0.1|u|p|4|554|dahua\n").unwrap();
+        let nohdr_canon = std::fs::canonicalize(&nohdr_src).unwrap_or_else(|_| nohdr_src.clone());
+        assert!(matches!(
+            classify_conf(Some(std::fs::read_to_string(&nohdr_src).unwrap())),
+            Ok(ConfKind::Encrypted(_))
+        ));
+        assert_eq!(migrate_from(&conf_nohdr, &nohdr_src, None).unwrap(), Some(nohdr_canon));
+        assert!(conf_nohdr.join(LEGACY_ORIGIN_FILE).is_file());
+        let _ = std::fs::remove_dir_all(&conf_nohdr);
+
         // Texto puro malformado também registra a origem
         let conf_bad = rtsp::private_dir().unwrap();
         let bad_src = src_plain_dir.join("malformado.conf");
@@ -4960,5 +5014,93 @@ mod t {
         let _ = std::fs::remove_dir_all(&conf);
         let _ = std::fs::remove_dir_all(&conf_err);
         let _ = std::fs::remove_dir_all(&ext_dir);
+    }
+
+    #[test]
+    fn editar_titulo_com_migracao_pendente_recusa_sem_criar_arquivo_e_preserva_apos_migrar() {
+        let d_casa = dev("Casa", "10.0.0.1", 4);
+        let d_loja = dev("Loja", "10.0.0.2", 4);
+        let d_matriz = dev("Matriz", "10.0.0.1", 4);
+        let no_legacy = PathBuf::from("/tmp/skald-inexistente-legado-ed.conf");
+
+        let conf = rtsp::private_dir().unwrap();
+        let cache_parent = rtsp::private_dir().unwrap();
+        let old_cache = cache_parent.join("cameras_edit");
+        std::fs::write(&old_cache, b"bloqueado").unwrap();
+        save(&conf, &[d_casa.clone(), d_loja.clone()], "senha1234").unwrap();
+        migrate_from(&conf, &no_legacy, Some(&old_cache)).unwrap();
+
+        let mut st = S {
+            conf: conf.clone(),
+            legacy_titles_cache: Some(old_cache.clone()),
+            devices: vec![d_casa.clone(), d_loja.clone()],
+            pw: "senha1234".into(),
+            editing: Some(0),
+            ..Default::default()
+        };
+
+        // 1) Cache ilegível recusa editar título, cita o cache antigo e não cria Casa.titles
+        let err_edit = save_channel_title(&st, 0, 1, "Novo").unwrap_err();
+        assert!(
+            err_edit.contains(&old_cache.display().to_string()),
+            "mensagem deve citar o caminho do cache antigo: {err_edit}"
+        );
+        assert!(!rtsp::titles_path(&conf, &d_casa).exists(), "não pode criar .titles parcial");
+
+        // 2) Renomear continua recusado
+        assert!(apply_save_form(&mut st, d_matriz.clone()).is_err());
+
+        // 3) Dispositivo com .titles local ou ausente no cache antigo continua editável
+        let conf_local = rtsp::private_dir().unwrap();
+        save(&conf_local, std::slice::from_ref(&d_casa), "senha1234").unwrap();
+        std::fs::write(rtsp::titles_path(&conf_local, &d_casa), "1|Local\n").unwrap();
+        let st_local = S {
+            conf: conf_local.clone(),
+            legacy_titles_cache: Some(old_cache.clone()),
+            devices: vec![d_casa.clone()],
+            pw: "senha1234".into(),
+            ..Default::default()
+        };
+        save_channel_title(&st_local, 0, 2, "Fundos").unwrap();
+        assert_eq!(rtsp::load_titles(&conf_local, &d_casa).get(&1).map(String::as_str), Some("Local"));
+        assert_eq!(rtsp::load_titles(&conf_local, &d_casa).get(&2).map(String::as_str), Some("Fundos"));
+
+        let cache_dir_other = cache_parent.join("cameras_vazio");
+        std::fs::create_dir_all(&cache_dir_other).unwrap();
+        let conf_other = rtsp::private_dir().unwrap();
+        save(&conf_other, std::slice::from_ref(&d_loja), "senha1234").unwrap();
+        let st_other = S {
+            conf: conf_other.clone(),
+            legacy_titles_cache: Some(cache_dir_other),
+            devices: vec![d_loja.clone()],
+            pw: "senha1234".into(),
+            ..Default::default()
+        };
+        save_channel_title(&st_other, 0, 1, "Caixa").unwrap();
+        assert_eq!(rtsp::load_titles(&conf_other, &d_loja).get(&1).map(String::as_str), Some("Caixa"));
+
+        // 4) Após corrigir o cache e migrar, editar um canal mantém os demais e renomear leva todos
+        std::fs::remove_file(&old_cache).unwrap();
+        std::fs::create_dir_all(&old_cache).unwrap();
+        std::fs::write(rtsp::titles_path(&old_cache, &d_casa), "1|Portaria\n2|Garagem\n").unwrap();
+        migrate_from(&conf, &no_legacy, Some(&old_cache)).unwrap();
+        assert!(conf.join(TITLES_MIGRATED_MARKER).exists());
+
+        save_channel_title(&st, 0, 1, "Entrada").unwrap();
+        let t_casa = rtsp::load_titles(&conf, &d_casa);
+        assert_eq!(t_casa.get(&1).map(String::as_str), Some("Entrada"));
+        assert_eq!(t_casa.get(&2).map(String::as_str), Some("Garagem"));
+
+        st.editing = Some(0);
+        apply_save_form(&mut st, d_matriz.clone()).unwrap();
+        assert!(!rtsp::titles_path(&conf, &d_casa).exists());
+        let t_mat = rtsp::load_titles(&conf, &d_matriz);
+        assert_eq!(t_mat.get(&1).map(String::as_str), Some("Entrada"));
+        assert_eq!(t_mat.get(&2).map(String::as_str), Some("Garagem"));
+
+        let _ = std::fs::remove_dir_all(&conf);
+        let _ = std::fs::remove_dir_all(&conf_local);
+        let _ = std::fs::remove_dir_all(&conf_other);
+        let _ = std::fs::remove_dir_all(&cache_parent);
     }
 }

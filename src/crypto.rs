@@ -4,6 +4,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rand::Rng;
 
 const ITER: u32 = 65536;
+const MIN_ENVELOPE_LEN: usize = 44;
 
 fn key(pw: &str, salt: &[u8]) -> Aes256Gcm {
     let mut k = [0u8; 32];
@@ -39,11 +40,20 @@ impl std::fmt::Display for DecryptError {
     }
 }
 
-pub fn decrypt(text: &str, pw: &str) -> Result<String, DecryptError> {
+fn decode_envelope(text: &str) -> Result<Vec<u8>, DecryptError> {
     let t = text.trim();
     let t = t.strip_prefix("BKP:").unwrap_or(t);
     let b = B64.decode(t).map_err(|_| DecryptError::Format)?;
-    if b.len() < 44 { return Err(DecryptError::Format); }
+    if b.len() < MIN_ENVELOPE_LEN { return Err(DecryptError::Format); }
+    Ok(b)
+}
+
+pub fn is_valid_envelope(text: &str) -> bool {
+    decode_envelope(text).is_ok()
+}
+
+pub fn decrypt(text: &str, pw: &str) -> Result<String, DecryptError> {
+    let b = decode_envelope(text)?;
     let pt = key(pw, &b[..16]).decrypt(Nonce::from_slice(&b[16..28]), &b[28..]).map_err(|_| DecryptError::Auth)?;
     String::from_utf8(pt).map_err(|_| DecryptError::Utf8)
 }
