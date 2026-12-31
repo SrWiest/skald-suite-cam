@@ -8,7 +8,7 @@
 
 ## Descrição
 
-`skald-suite-cam` (v0.1.1) é um aplicativo Rust com interface gráfica em Slint para gerenciamento de dispositivos de câmera. Permite cadastrar, editar, excluir e monitorar dispositivos RTSP/ONVIF, controlar PTZ, visualizar canais ao vivo, reproduzir gravações, organizar mosaicos e criar painéis de mural com capturas periódicas. O cadastro de dispositivos é armazenado em `devices.conf` com criptografia AES-GCM (PBKDF2) e suporte a migração de cadastros legados não criptografados.
+`skald-suite-cam` (v0.1.2) é um aplicativo Rust com interface gráfica em Slint para gerenciamento de dispositivos de câmera. Permite cadastrar, editar, excluir e monitorar dispositivos RTSP/ONVIF, controlar PTZ, visualizar canais ao vivo, reproduzir gravações, organizar mosaicos e criar painéis de mural com capturas periódicas. O cadastro de dispositivos é armazenado em `devices.conf` com criptografia AES-GCM (PBKDF2) e suporte a migração de cadastros legados não criptografados.
 
 ## Recursos
 

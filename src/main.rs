@@ -2,6 +2,7 @@
 
 mod crypto;
 mod model;
+mod names;
 mod onvif;
 mod player;
 mod proc;
@@ -10,7 +11,7 @@ mod rtsp;
 use model::Device;
 use slint::{Model, ModelRc, VecModel, Weak};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::{File, OpenOptions},
     io::Write,
     net::{TcpStream, ToSocketAddrs},
@@ -34,12 +35,17 @@ struct S {
     status: HashMap<String, (String, i32)>,
     editing: Option<usize>,
     chans: Vec<(usize, u32)>, // mosaico: (índice do dispositivo, canal)
+    mosaic_keys: Vec<(DevNameKey, String, u32)>,
     msel: Vec<bool>,
+    dev_names: HashMap<DevNameKey, Result<BTreeMap<u32, String>, String>>,
+    dev_names_busy: HashSet<DevNameKey>,
+    view_dev_key: Option<DevNameKey>,
     wall_stop: Arc<AtomicBool>,
     wall_threads: Vec<JoinHandle<()>>,
     diag_stop: Arc<AtomicBool>,
     ptz: Option<Arc<onvif::Ptz>>,
     ptz_gen: u64,
+    ptz_refused: bool, // senha recusada no ONVIF: trocar de canal não repete (bloqueio por tentativas)
     ptz_move_stop: Option<Arc<AtomicBool>>,
     prompt: String,
     import_path: Option<PathBuf>,
@@ -49,6 +55,7 @@ struct S {
     thumbs_dir: Option<PathBuf>,
     rev: u64,
     player_dev: String,
+    player_dev_key: Option<DevNameKey>,
     blocked: bool,
     legacy_unencrypted: bool,
     legacy_plain_path: Option<PathBuf>,
@@ -65,6 +72,7 @@ const BEFORE_IMPORT_PREFIX: &str = "devices.conf.before-import-";
 const BEFORE_IMPORT_SUFFIX: &str = ".bak";
 const TITLES_MIGRATED_MARKER: &str = ".titles-migrated";
 const LEGACY_ORIGIN_FILE: &str = ".legado-origem";
+type DevNameKey = (String, String, String, String);
 type Sh = Arc<Mutex<S>>;
 static FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LOCK_UNTIL: AtomicU64 = AtomicU64::new(0); // bloqueio: 30s × (falhas-4) a partir da 5ª
@@ -240,11 +248,6 @@ fn toast(w: &Weak<MainWindow>, msg: impl Into<String>) {
 }
 
 fn channels(d: &Device) -> u32 { if d.typ == "cam" { 1 } else { d.max.max(1) } }
-
-pub(crate) fn confirmed_profile(_d: &Device, _ch: u32) -> Option<String> {
-    // O formato atual de cadastro não guarda o mapeamento confirmado canal -> perfil ONVIF.
-    None
-}
 
 #[cfg(any(windows, test))]
 fn is_windows_reserved_stem(s: &str) -> bool {
@@ -1132,13 +1135,443 @@ fn rebuild(ui: &MainWindow, s: &S) {
     ui.set_devices(ModelRc::new(VecModel::from(rows)));
 }
 
-fn view_rows(s: &S, d: &Device) -> Vec<ChRow> {
-    let t = rtsp::load_titles(&s.conf, d);
-    (1..=channels(d)).map(|n| ChRow {
-        label: match t.get(&n) { Some(x) => format!("Canal {n} — {x}"), None => format!("Canal {n}") }.into(),
-        on: false,
-        ptz: confirmed_profile(d, n).is_some(),
-    }).collect()
+fn dev_name_key(d: &Device) -> DevNameKey {
+    (d.ip.clone(), d.user.clone(), d.pass.clone(), d.brand.clone())
+}
+
+fn supports_dev_names(d: &Device) -> bool {
+    matches!(d.typ.as_str(), "dvr" | "nvr")
+}
+
+fn channel_custom_name(
+    user_titles: &BTreeMap<u32, String>,
+    dev_entry: Option<&Result<BTreeMap<u32, String>, String>>,
+    ch: u32,
+) -> Option<String> {
+    if let Some(u) = user_titles.get(&ch).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return Some(u.to_string());
+    }
+    if let Some(Ok(map)) = dev_entry
+        && let Some(n) = map.get(&ch).map(|s| s.trim()).filter(|s| !s.is_empty())
+    {
+        return Some(n.to_string());
+    }
+    None
+}
+
+fn channel_name(
+    user_titles: &BTreeMap<u32, String>,
+    dev_entry: Option<&Result<BTreeMap<u32, String>, String>>,
+    ch: u32,
+) -> String {
+    channel_custom_name(user_titles, dev_entry, ch).unwrap_or_else(|| format!("Canal {ch}"))
+}
+
+fn mosaic_row_label(
+    dev_name: &str,
+    ch: u32,
+    user_titles: &BTreeMap<u32, String>,
+    dev_entry: Option<&Result<BTreeMap<u32, String>, String>>,
+) -> String {
+    let name = channel_name(user_titles, dev_entry, ch);
+    let default_name = format!("Canal {ch}");
+    if name == default_name {
+        format!("{dev_name} — {default_name}")
+    } else {
+        format!("{dev_name} — {default_name} ({name})")
+    }
+}
+
+fn player_channel_names(
+    d: &Device,
+    user_titles: &BTreeMap<u32, String>,
+    dev_entry: Option<&Result<BTreeMap<u32, String>, String>>,
+) -> Vec<String> {
+    (1..=channels(d))
+        .map(|n| channel_name(user_titles, dev_entry, n))
+        .collect()
+}
+
+fn view_rows_from(
+    d: &Device,
+    user_titles: &BTreeMap<u32, String>,
+    dev_entry: Option<&Result<BTreeMap<u32, String>, String>>,
+) -> Vec<ChRow> {
+    (1..=channels(d))
+        .map(|n| ChRow {
+            label: channel_name(user_titles, dev_entry, n).into(),
+            on: false,
+        })
+        .collect()
+}
+
+fn should_fetch_dev_names(s: &S, d: &Device, retry_transient: bool) -> bool {
+    if !supports_dev_names(d) {
+        return false;
+    }
+    let key = dev_name_key(d);
+    if s.dev_names_busy.contains(&key) {
+        return false;
+    }
+    match s.dev_names.get(&key) {
+        None => true,
+        Some(Ok(_)) => false,
+        Some(Err(e)) if e == names::AUTH_ERR => false,
+        Some(Err(_)) => retry_transient,
+    }
+}
+
+fn take_dev_names_batch(s: &mut S, devs: Vec<Device>, retry_transient: bool) -> Vec<Device> {
+    let mut out = Vec::new();
+    for d in devs {
+        if should_fetch_dev_names(s, &d, retry_transient) {
+            s.dev_names_busy.insert(dev_name_key(&d));
+            out.push(d);
+        }
+    }
+    out
+}
+
+fn record_dev_names_result(
+    s: &mut S,
+    key: &DevNameKey,
+    res: Result<BTreeMap<u32, String>, String>,
+) -> bool {
+    s.dev_names_busy.remove(key);
+    if !s.devices.iter().any(|d| dev_name_key(d) == *key) {
+        return false;
+    }
+    let ok = res.is_ok();
+    s.dev_names.insert(key.clone(), res);
+    ok
+}
+
+fn apply_dev_names_to_ui(ui: &MainWindow, sh: &Sh, key: &DevNameKey) {
+    let page = ui.get_page();
+    let sel = ui.get_sel();
+    let (conf, dev_entry, view_dev, mosaic_targets, player_dev) = {
+        let s = sh.lock().unwrap();
+        let Some(entry) = s.dev_names.get(key).cloned() else { return };
+        if entry.is_err() || !s.devices.iter().any(|d| dev_name_key(d) == *key) {
+            return;
+        }
+        // listas atualizam mesmo escondidas atrás do vídeo: voltam na tela com o nome certo
+        let view_dev = if s.view_dev_key.as_ref() == Some(key) {
+            dev_at(&s, sel).filter(|d| dev_name_key(d) == *key)
+        } else {
+            None
+        };
+        let mosaic_targets: Vec<(usize, Device, u32)> = s
+            .mosaic_keys
+            .iter()
+            .enumerate()
+            .filter_map(|(row_idx, (row_key, row_dev_name, ch))| {
+                if row_key != key {
+                    return None;
+                }
+                let d = s
+                    .devices
+                    .iter()
+                    .find(|d| dev_name_key(d) == *key && d.name == *row_dev_name)?;
+                Some((row_idx, d.clone(), *ch))
+            })
+            .collect();
+        let player_dev = if page == "player" && s.player_dev_key.as_ref() == Some(key) {
+            s.devices
+                .iter()
+                .find(|d| dev_name_key(d) == *key && d.name == s.player_dev)
+                .cloned()
+        } else {
+            None
+        };
+        (s.conf.clone(), entry, view_dev, mosaic_targets, player_dev)
+    };
+
+    if let Some(d) = view_dev {
+        let t = rtsp::load_titles(&conf, &d);
+        let m = ui.get_v_ch();
+        let count = m.row_count().min(channels(&d) as usize);
+        for i in 0..count {
+            if let Some(mut r) = m.row_data(i) {
+                r.label = channel_name(&t, Some(&dev_entry), (i + 1) as u32).into();
+                m.set_row_data(i, r);
+            }
+        }
+    }
+    if !mosaic_targets.is_empty() {
+        let mut titles_cache: HashMap<String, BTreeMap<u32, String>> = HashMap::new();
+        let m = ui.get_m_ch();
+        for (row_idx, d, ch) in mosaic_targets {
+            let t = titles_cache
+                .entry(d.name.clone())
+                .or_insert_with(|| rtsp::load_titles(&conf, &d));
+            if let Some(mut r) = m.row_data(row_idx) {
+                r.label = mosaic_row_label(&d.name, ch, t, Some(&dev_entry)).into();
+                m.set_row_data(row_idx, r);
+            }
+        }
+    }
+    if let Some(d) = player_dev {
+        let t = rtsp::load_titles(&conf, &d);
+        let ch_names = player_channel_names(&d, &t, Some(&dev_entry));
+        if let Some(title) = player::update_channel_names(ch_names) {
+            ui.set_player_title(title.into());
+        }
+    }
+}
+
+fn spawn_fetch_dev_names(devs: Vec<Device>, retry_transient: bool, sh: &Sh, w: &Weak<MainWindow>) {
+    let batch = {
+        let mut s = sh.lock().unwrap();
+        take_dev_names_batch(&mut s, devs, retry_transient)
+    };
+    if batch.is_empty() {
+        return;
+    }
+    let workers = batch.len().min(4);
+    let queue = Arc::new(Mutex::new(VecDeque::from(batch)));
+    for _ in 0..workers {
+        let queue = queue.clone();
+        let sh = sh.clone();
+        let w = w.clone();
+        std::thread::spawn(move || {
+            loop {
+                let Some(d) = queue.lock().unwrap().pop_front() else { break };
+                let key = dev_name_key(&d);
+                if sh.lock().unwrap().closing {
+                    sh.lock().unwrap().dev_names_busy.remove(&key);
+                    continue;
+                }
+                let res = names::fetch(&d);
+                let updated = {
+                    let mut s = sh.lock().unwrap();
+                    record_dev_names_result(&mut s, &key, res)
+                };
+                if updated {
+                    let sh_ui = sh.clone();
+                    let _ = w.upgrade_in_event_loop(move |ui| {
+                        apply_dev_names_to_ui(&ui, &sh_ui, &key);
+                    });
+                }
+            }
+        });
+    }
+}
+
+fn close_ptz(ui: &MainWindow, sh: &Sh, w: &Weak<MainWindow>) {
+    {
+        let mut s = sh.lock().unwrap();
+        stop_and_invalidate_ptz(&mut s, w);
+    }
+    ui.set_ptz_on(false);
+    ui.set_z_ready(false);
+    ui.set_z_zoom(false);
+}
+
+fn start_ptz(ui: &MainWindow, sh: &Sh, w: &Weak<MainWindow>) {
+    let (d, ch, ptz_epoch) = {
+        let mut s = sh.lock().unwrap();
+        let Some(d) = dev_at(&s, ui.get_sel()) else { return };
+        let sel = ui.get_v_sel();
+        if sel < 0 || sel as u32 >= channels(&d) { return; }
+        let ch = sel as u32 + 1;
+        stop_and_invalidate_ptz(&mut s, w);
+        s.ptz_refused = false;
+        (d, ch, s.ptz_gen)
+    };
+    ui.set_z_ready(false);
+    ui.set_z_zoom(false);
+    ui.set_z_info("Conectando ao ONVIF…".into());
+    ui.set_ptz_on(true);
+    let sh2 = sh.clone();
+    let w = w.clone();
+    std::thread::spawn(move || {
+        let mut p = onvif::Ptz::new(&d.ip, &d.user, &d.pass);
+        let cancelled = || sh2.lock().unwrap().ptz_gen != ptz_epoch;
+        match p.connect(ch, d.typ == "cam", &cancelled) {
+            Ok(()) => {
+                let z = p.has_zoom;
+                let arc = Arc::new(p);
+                {
+                    let mut s = sh2.lock().unwrap();
+                    if s.ptz_gen != ptz_epoch { return; }
+                    s.ptz = Some(arc);
+                }
+                let sh3 = sh2.clone();
+                let _ = w.upgrade_in_event_loop(move |ui| {
+                    if sh3.lock().unwrap().ptz_gen != ptz_epoch || !ui.get_ptz_on() { return; }
+                    ui.set_z_ready(true);
+                    ui.set_z_zoom(z);
+                    ui.set_z_info("Segure o botão para mover; solte para parar.".into());
+                });
+            }
+            Err(e) => {
+                {
+                    let mut s = sh2.lock().unwrap();
+                    if s.ptz_gen != ptz_epoch { return; }
+                    s.ptz_refused = e.contains("Usuário ou senha recusados");
+                }
+                let sh3 = sh2.clone();
+                let _ = w.upgrade_in_event_loop(move |ui| {
+                    if sh3.lock().unwrap().ptz_gen != ptz_epoch || !ui.get_ptz_on() { return; }
+                    ui.set_z_info(format!("Falha ONVIF: {e}").into());
+                });
+            }
+        }
+    });
+}
+
+/// `for_ptz`: o player externo recebe só o canal escolhido; se trocasse de canal, o PTZ moveria outra câmera.
+fn open_live(ui: &MainWindow, sh: &Sh, w: &Weak<MainWindow>, for_ptz: bool) -> bool {
+    let (d, conf, dev_entry) = {
+        let s = sh.lock().unwrap();
+        let Some(idx) = usize::try_from(ui.get_sel()).ok() else { return false };
+        let Some(d) = s.devices.get(idx).cloned() else { return false };
+        if let Err(e) = ensure_device_usable(&s, idx) {
+            toast(w, e);
+            return false;
+        }
+        let key = dev_name_key(&d);
+        (d, s.conf.clone(), s.dev_names.get(&key).cloned())
+    };
+    if channels(&d) > model::MAX_CANAIS {
+        toast(w, format!("{} excede o limite operacional de {} canais", d.name, model::MAX_CANAIS));
+        return false;
+    }
+    close_ptz(ui, sh, w);
+    let single_cam = d.typ == "cam";
+    let main = ui.get_stream() == "Principal";
+    let urls: Vec<String> = (1..=channels(&d)).map(|n| rtsp::live_url(&d, n, main)).collect();
+    let start = if single_cam {
+        0
+    } else {
+        (ui.get_v_sel().max(0) as usize).min(urls.len().saturating_sub(1))
+    };
+    let user_titles = rtsp::load_titles(&conf, &d);
+    let ch_names = player_channel_names(&d, &user_titles, dev_entry.as_ref());
+    if player::AVAILABLE.load(SeqCst) {
+        player::set_device_name(&d.name, ch_names, single_cam);
+        match player::play(&urls, start) {
+            Ok(()) => {
+                {
+                    let mut s = sh.lock().unwrap();
+                    s.player_dev = d.name.clone();
+                    s.player_dev_key = Some(dev_name_key(&d));
+                    s.video_open = true;
+                }
+                notify_monitor();
+                ui.set_v_sel(start as i32);
+                let title = player::loading_title().unwrap_or_else(|| {
+                    if single_cam {
+                        format!("{} — carregando…", d.name)
+                    } else {
+                        format!("{} — carregando canal {}/{}", d.name, start + 1, urls.len())
+                    }
+                });
+                ui.set_player_title(title.into());
+                ui.set_modal("".into());
+                ui.set_page("player".into());
+                return true;
+            }
+            Err(e) => toast(w, e),
+        }
+    }
+    let (urls, start) = if for_ptz {
+        toast(w, format!("Abrindo canal {}", start + 1));
+        (&urls[start..=start], 0)
+    } else {
+        toast(w, format!("Abrindo canal {} (← → troca de canal)", start + 1));
+        (&urls[..], start)
+    };
+    let guard = ExtVideoGuard::acquire(sh);
+    let w_err = w.clone();
+    match rtsp::play_live_list(
+        urls,
+        start,
+        Some(Box::new(move |_| {
+            toast(&w_err, "Falha na reprodução de vídeo");
+        })),
+        Some(Box::new(move || drop(guard))),
+    ) {
+        Ok(()) => true,
+        Err(e) => {
+            toast(w, e);
+            false
+        }
+    }
+}
+
+fn nav_player(ui: &MainWindow, sh: &Sh, w: &Weak<MainWindow>, delta: i32, goto: Option<usize>) {
+    let was_ptz = ui.get_ptz_on();
+    {
+        let mut s = sh.lock().unwrap();
+        stop_and_invalidate_ptz(&mut s, w);
+    }
+    ui.set_z_ready(false);
+    ui.set_z_zoom(false);
+    match player::nav(delta, goto) {
+        Ok((p, n)) => {
+            ui.set_v_sel(p.saturating_sub(1) as i32);
+            let title = player::loading_title().unwrap_or_else(|| {
+                let name = sh.lock().unwrap().player_dev.clone();
+                format!("{name} — carregando canal {p}/{n}")
+            });
+            ui.set_player_title(title.into());
+            if was_ptz && !sh.lock().unwrap().ptz_refused {
+                start_ptz(ui, sh, w);
+            }
+        }
+        Err(e) => {
+            if was_ptz {
+                ui.set_ptz_on(false);
+            }
+            toast(w, e);
+        }
+    }
+}
+
+fn open_device_with_live(
+    ui: &MainWindow,
+    sh: &Sh,
+    w: &Weak<MainWindow>,
+    live_fn: impl FnOnce(&MainWindow, &Sh, &Weak<MainWindow>),
+) {
+    close_ptz(ui, sh, w);
+    let (d, conf, dev_entry) = {
+        let mut s = sh.lock().unwrap();
+        let Some(idx) = usize::try_from(ui.get_sel()).ok() else { return };
+        let Some(d) = s.devices.get(idx).cloned() else { return };
+        if let Err(e) = ensure_device_usable(&s, idx) {
+            toast(w, e);
+            return;
+        }
+        if channels(&d) > model::MAX_CANAIS {
+            toast(w, format!("{} excede o limite operacional de {} canais", d.name, model::MAX_CANAIS));
+            return;
+        }
+        let key = dev_name_key(&d);
+        s.view_dev_key = if d.typ == "cam" { None } else { Some(key.clone()) };
+        (d, s.conf.clone(), s.dev_names.get(&key).cloned())
+    };
+    if d.typ == "cam" {
+        ui.set_v_single(true);
+        ui.set_v_sel(0);
+        live_fn(ui, sh, w);
+        return;
+    }
+    let user_titles = rtsp::load_titles(&conf, &d);
+    ui.set_v_single(false);
+    ui.set_v_title(format!("{} — {}", d.name, d.ip).into());
+    ui.set_v_ch(ModelRc::new(VecModel::from(view_rows_from(&d, &user_titles, dev_entry.as_ref()))));
+    ui.set_v_sel(0);
+    ui.set_modal("view".into());
+    spawn_fetch_dev_names(vec![d], true, sh, w);
+}
+
+fn open_device_action(ui: &MainWindow, sh: &Sh, w: &Weak<MainWindow>) {
+    open_device_with_live(ui, sh, w, |ui, sh, w| {
+        let _ = open_live(ui, sh, w, false);
+    });
 }
 
 // Sonda canais em lotes paralelos; `on(canal, online)` é chamado após cada lote se não cancelado.
@@ -2068,32 +2501,24 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     cb!(on_filter_changed, |ui, sh, _w| { rebuild(&ui, &sh.lock().unwrap()); });
     cb!(on_close_modal, |ui, sh, w| {
-        let mut s = sh.lock().unwrap();
-        s.diag_stop.store(true, SeqCst);
-        s.pending_import = None;
-        s.pending_delete = None;
-        stop_and_invalidate_ptz(&mut s, &w);
+        {
+            let mut s = sh.lock().unwrap();
+            s.diag_stop.store(true, SeqCst);
+            s.pending_import = None;
+            s.pending_delete = None;
+            s.view_dev_key = None;
+            stop_and_invalidate_ptz(&mut s, &w);
+        }
+        ui.set_ptz_on(false);
+        ui.set_z_ready(false);
+        ui.set_z_zoom(false);
         ui.set_pr_cur("".into()); ui.set_pr_a("".into()); ui.set_pr_b("".into());
         ui.set_modal("".into());
     });
 
     // ---------- dispositivo ----------
     cb!(on_open_device, |ui, sh, w| {
-        let s = sh.lock().unwrap();
-        let Some(idx) = usize::try_from(ui.get_sel()).ok() else { return };
-        let Some(d) = s.devices.get(idx) else { return };
-        if let Err(e) = ensure_device_usable(&s, idx) {
-            toast(&w, e);
-            return;
-        }
-        if channels(d) > model::MAX_CANAIS {
-            toast(&w, format!("{} excede o limite operacional de {} canais", d.name, model::MAX_CANAIS));
-            return;
-        }
-        ui.set_v_title(format!("{} — {}", d.name, d.ip).into());
-        ui.set_v_ch(ModelRc::new(VecModel::from(view_rows(&s, d))));
-        ui.set_v_sel(0);
-        ui.set_modal("view".into());
+        open_device_action(&ui, &sh, &w);
     });
     cb!(on_open_web, |ui, sh, _w| {
         let sel = ui.get_sel();
@@ -2115,101 +2540,68 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     cb!(on_live, |ui, sh, w| {
-        let d = {
-            let s = sh.lock().unwrap();
-            let Some(idx) = usize::try_from(ui.get_sel()).ok() else { return };
-            let Some(d) = s.devices.get(idx).cloned() else { return };
-            if let Err(e) = ensure_device_usable(&s, idx) {
-                toast(&w, e);
-                return;
-            }
-            d
-        };
-        if channels(&d) > model::MAX_CANAIS {
-            toast(&w, format!("{} excede o limite operacional de {} canais", d.name, model::MAX_CANAIS));
-            return;
+        let _ = open_live(&ui, &sh, &w, false);
+    });
+    cb!(on_view_ptz, |ui, sh, w| {
+        if open_live(&ui, &sh, &w, true) {
+            start_ptz(&ui, &sh, &w);
         }
-        let (start, main) = (ui.get_v_sel().max(0) as usize, ui.get_stream() == "Principal");
-        let urls: Vec<String> = (1..=channels(&d)).map(|n| rtsp::live_url(&d, n, main)).collect();
-        if player::AVAILABLE.load(SeqCst) {
-            player::set_device_name(&d.name);
-            match player::play(&urls, start) {
-                Ok(()) => {
-                    {
-                        let mut s = sh.lock().unwrap();
-                        s.player_dev = d.name.clone();
-                        s.video_open = true;
-                    }
-                    notify_monitor();
-                    ui.set_player_title(format!("{} — carregando canal {}/{}", d.name, start + 1, urls.len()).into());
-                    ui.set_modal("".into());
-                    ui.set_page("player".into());
-                    return;
-                }
-                Err(e) => toast(&w, e),
-            }
-        }
-        toast(&w, format!("Abrindo canal {} (← → troca de canal)", start + 1));
-        let guard = ExtVideoGuard::acquire(&sh);
-        let w_err = w.clone();
-        if let Err(e) = rtsp::play_live_list(
-            &urls,
-            start,
-            Some(Box::new(move |_| {
-                toast(&w_err, "Falha na reprodução de vídeo");
-            })),
-            Some(Box::new(move || drop(guard))),
-        ) { toast(&w, e); }
     });
     cb!(on_player_nav, |ui, sh, w, delta| {
-        match player::nav(delta, None) {
-            Ok((p, n)) => {
-                let name = sh.lock().unwrap().player_dev.clone();
-                ui.set_player_title(format!("{name} — carregando canal {p}/{n}").into());
-            }
-            Err(e) => toast(&w, e),
-        }
+        nav_player(&ui, &sh, &w, delta, None);
     });
     cb!(on_player_goto, |ui, sh, w, i| {
-        match player::nav(0, Some(i.max(0) as usize)) {
-            Ok((p, n)) => {
-                let name = sh.lock().unwrap().player_dev.clone();
-                ui.set_player_title(format!("{name} — carregando canal {p}/{n}").into());
-            }
-            Err(e) => toast(&w, e),
-        }
+        nav_player(&ui, &sh, &w, 0, Some(i.max(0) as usize));
     });
     cb!(on_grid_retry, |_ui, _sh, _w, i| {
         if let Ok(idx) = usize::try_from(i) {
             player::retry_grid_slot(idx);
         }
     });
-    cb!(on_player_close, |ui, sh, _w| {
+    cb!(on_player_close, |ui, sh, w| {
+        close_ptz(&ui, &sh, &w);
         player::stop(); ui.window().set_fullscreen(false);
         let grid = ui.get_page() == "grid";
-        ui.set_page("main".into()); ui.set_modal(if grid { "mosaic" } else { "view" }.into());
-        sh.lock().unwrap().video_open = false;
+        let single = ui.get_v_single();
+        ui.set_page("main".into());
+        ui.set_modal(if grid { "mosaic" } else if single { "" } else { "view" }.into());
+        {
+            let mut s = sh.lock().unwrap();
+            s.video_open = false;
+            s.player_dev_key = None;
+        }
         notify_monitor();
     });
     cb!(on_player_info, |ui, sh, _w| {
         player::mark_info_shown();
         let name = sh.lock().unwrap().player_dev.clone();
-        let ch_txt = match player::current_channel() {
-            Some((p, n)) => format!("canal {p}/{n} · "),
-            None => String::new(),
+        let ch_txt = if ui.get_v_single() {
+            String::new()
+        } else {
+            match player::current_channel() {
+                Some((p, n)) => format!("canal {p}/{n} · "),
+                None => String::new(),
+            }
         };
         ui.set_player_title(format!("{name} — {ch_txt}{}", player::info()).into());
     });
     cb!(on_player_fs, |ui, _sh, _w| { let w = ui.window(); w.set_fullscreen(!w.is_fullscreen()); });
-    cb!(on_rename, |ui, sh, _w| {
-        let mut s = sh.lock().unwrap();
-        let Some(d) = dev_at(&s, ui.get_sel()) else { return };
+    cb!(on_rename, |ui, sh, w| {
+        close_ptz(&ui, &sh, &w);
+        let (d, conf, dev_entry) = {
+            let mut s = sh.lock().unwrap();
+            let Some(d) = dev_at(&s, ui.get_sel()) else { return };
+            s.prompt = "rename".into();
+            let key = dev_name_key(&d);
+            (d, s.conf.clone(), s.dev_names.get(&key).cloned())
+        };
         let ch = ui.get_v_sel() as u32 + 1;
-        s.prompt = "rename".into();
+        let user_titles = rtsp::load_titles(&conf, &d);
+        let cur_name = channel_custom_name(&user_titles, dev_entry.as_ref(), ch).unwrap_or_default();
         ui.set_pr_title("Renomear canal".into()); ui.set_pr_label0("".into()); ui.set_pr_label(format!("Nome do canal {ch}").into()); ui.set_pr_label2("".into());
         ui.set_pr_secret(false);
         ui.set_pr_cur("".into());
-        ui.set_pr_a(rtsp::load_titles(&s.conf, &d).get(&ch).cloned().unwrap_or_default().into());
+        ui.set_pr_a(cur_name.into());
         ui.set_pr_b("".into());
         ui.set_modal("prompt".into());
     });
@@ -2231,7 +2623,11 @@ fn main() -> Result<(), slint::PlatformError> {
                         toast(&w, e);
                         return;
                     }
-                    ui.set_v_ch(ModelRc::new(VecModel::from(view_rows(&s, &d))));
+                    let dev_entry = s.dev_names.get(&dev_name_key(&d)).cloned();
+                    let conf = s.conf.clone();
+                    drop(s);
+                    let t = rtsp::load_titles(&conf, &d);
+                    ui.set_v_ch(ModelRc::new(VecModel::from(view_rows_from(&d, &t, dev_entry.as_ref()))));
                 }
                 ui.set_modal("view".into());
             }
@@ -2294,7 +2690,8 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     // ---------- playback ----------
-    cb!(on_open_playback, |ui, _sh, _w| {
+    cb!(on_open_playback, |ui, sh, w| {
+        close_ptz(&ui, &sh, &w);
         let now = chrono::Local::now() - chrono::Duration::minutes(10);
         ui.set_p_date(now.format("%Y-%m-%d").to_string().into());
         ui.set_p_time(now.format("%H:%M").to_string().into());
@@ -2334,7 +2731,7 @@ fn main() -> Result<(), slint::PlatformError> {
         };
         let f = "%Y_%m_%d_%H_%M_%S";
         let url = rtsp::playback_url(&d, ch, &start.format(f).to_string(), &end.format(f).to_string());
-        ui.set_modal("view".into());
+        ui.set_modal(if ui.get_v_single() { "" } else { "view" }.into());
         let w = w.clone();
         let sh = sh.clone();
         std::thread::spawn(move || {
@@ -2402,49 +2799,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // ---------- PTZ ----------
     cb!(on_open_ptz, |ui, sh, w| {
-        let (d, ch, prof, ptz_epoch) = {
-            let mut s = sh.lock().unwrap();
-            let Some(d) = dev_at(&s, ui.get_sel()) else { return };
-            let ch = ui.get_v_sel().max(0) as u32 + 1;
-            let Some(prof) = confirmed_profile(&d, ch) else {
-                toast(&w, "PTZ desabilitado: canal sem perfil ONVIF confirmado");
-                return;
-            };
-            stop_and_invalidate_ptz(&mut s, &w);
-            (d, ch, prof, s.ptz_gen)
-        };
-        let _ = ch;
-        ui.set_z_ready(false); ui.set_z_zoom(false); ui.set_z_info("Conectando ao ONVIF…".into());
-        ui.set_modal("ptz".into());
-        let sh2 = sh.clone();
-        let w = w.clone();
-        std::thread::spawn(move || {
-            let mut p = onvif::Ptz::new(&d.ip, &d.user, &d.pass);
-            match p.connect(&prof) {
-                Ok(()) => {
-                    let z = p.has_zoom;
-                    let arc = Arc::new(p);
-                    {
-                        let mut s = sh2.lock().unwrap();
-                        if s.ptz_gen != ptz_epoch { return; }
-                        s.ptz = Some(arc);
-                    }
-                    let sh3 = sh2.clone();
-                    let _ = w.upgrade_in_event_loop(move |ui| {
-                        if sh3.lock().unwrap().ptz_gen != ptz_epoch || ui.get_modal() != "ptz" { return; }
-                        ui.set_z_ready(true); ui.set_z_zoom(z);
-                        ui.set_z_info("Segure o botão para mover; solte para parar.".into());
-                    });
-                }
-                Err(e) => {
-                    let sh3 = sh2.clone();
-                    let _ = w.upgrade_in_event_loop(move |ui| {
-                        if sh3.lock().unwrap().ptz_gen != ptz_epoch || ui.get_modal() != "ptz" { return; }
-                        ui.set_z_info(format!("Falha ONVIF: {e}").into());
-                    });
-                }
-            }
-        });
+        start_ptz(&ui, &sh, &w);
     });
     cb!(on_ptz_move, |_ui, sh, w, x, y, z| {
         let (target, ptz_epoch, move_stop) = {
@@ -2475,9 +2830,7 @@ fn main() -> Result<(), slint::PlatformError> {
         enqueue_ptz_stop(&mut s, &w);
     });
     cb!(on_ptz_close, |ui, sh, w| {
-        let mut s = sh.lock().unwrap();
-        stop_and_invalidate_ptz(&mut s, &w);
-        ui.set_modal("view".into());
+        close_ptz(&ui, &sh, &w);
     });
 
     // ---------- diagnóstico ----------
@@ -2575,30 +2928,44 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // ---------- mosaico / mural ----------
     cb!(on_open_mosaic, |ui, sh, w| {
-        let mut s = sh.lock().unwrap();
-        if let Some(msg) = conflict_summary(&s.devices) {
-            toast(&w, format!("Resolva o conflito antes de abrir o mosaico ({msg})"));
-            return;
-        }
-        if let Some(d) = s.devices.iter().find(|d| channels(d) > model::MAX_CANAIS) {
-            toast(&w, format!("{} excede o limite operacional de {} canais", d.name, model::MAX_CANAIS));
-            return;
-        }
-        let mut chans = vec![]; let mut rows = vec![];
-        for (i, d) in s.devices.iter().enumerate() {
-            let t = rtsp::load_titles(&s.conf, d);
+        close_ptz(&ui, &sh, &w);
+        let (conf, devs, dev_names_snap) = {
+            let s = sh.lock().unwrap();
+            if let Some(msg) = conflict_summary(&s.devices) {
+                toast(&w, format!("Resolva o conflito antes de abrir o mosaico ({msg})"));
+                return;
+            }
+            if let Some(d) = s.devices.iter().find(|d| channels(d) > model::MAX_CANAIS) {
+                toast(&w, format!("{} excede o limite operacional de {} canais", d.name, model::MAX_CANAIS));
+                return;
+            }
+            (s.conf.clone(), s.devices.clone(), s.dev_names.clone())
+        };
+        let mut chans = vec![];
+        let mut mosaic_keys = vec![];
+        let mut rows = vec![];
+        for (i, d) in devs.iter().enumerate() {
+            let t = rtsp::load_titles(&conf, d);
+            let key = dev_name_key(d);
+            let dev_entry = dev_names_snap.get(&key);
             for c in 1..=channels(d) {
                 chans.push((i, c));
+                mosaic_keys.push((key.clone(), d.name.clone(), c));
                 rows.push(ChRow {
-                    label: format!("{} — Canal {c}{}", d.name, t.get(&c).map(|x| format!(" ({x})")).unwrap_or_default()).into(),
+                    label: mosaic_row_label(&d.name, c, &t, dev_entry).into(),
                     on: false,
-                    ptz: false,
                 });
             }
         }
-        s.msel = vec![false; chans.len()]; s.chans = chans;
+        {
+            let mut s = sh.lock().unwrap();
+            s.msel = vec![false; chans.len()];
+            s.chans = chans;
+            s.mosaic_keys = mosaic_keys;
+        }
         ui.set_m_ch(ModelRc::new(VecModel::from(rows)));
         ui.set_modal("mosaic".into());
+        spawn_fetch_dev_names(devs, false, &sh, &w);
     });
     cb!(on_mosaic_toggle, |ui, sh, _w, i| {
         let mut s = sh.lock().unwrap();
@@ -2771,6 +3138,11 @@ fn main() -> Result<(), slint::PlatformError> {
             s.closing = true;
             stop_and_invalidate_ptz(&mut s, &w_close);
             drop(s);
+            if let Some(ui) = w_close.upgrade() {
+                ui.set_ptz_on(false);
+                ui.set_z_ready(false);
+                ui.set_z_zoom(false);
+            }
             notify_monitor();
             slint::CloseRequestResponse::HideWindow
         });
@@ -3403,8 +3775,6 @@ mod t {
 
     #[test]
     fn e05_e06_e07_ptz_fila_destino_correto_e_repeticao_stop() {
-        assert!(confirmed_profile(&dev("DVR", "10.0.0.1", 8), 5).is_none());
-
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let reqs = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -3442,6 +3812,10 @@ mod t {
                     format!("<tt:Media><tt:XAddr>http://127.0.0.1:{port}/m</tt:XAddr></tt:Media><tt:PTZ><tt:XAddr>http://127.0.0.1:{port}/z</tt:XAddr></tt:PTZ>")
                 } else if req.contains("GetProfiles") {
                     r#"<trt:Profiles token="profA"><tt:PTZConfiguration token="cA"/></trt:Profiles><trt:Profiles token="profB"><tt:PTZConfiguration token="cB"/></trt:Profiles>"#.to_string()
+                } else if req.contains("GetStreamUri") && req.contains("profA") {
+                    "<trt:MediaUri><tt:Uri>rtsp://127.0.0.1/cam/realmonitor?channel=1&amp;subtype=0</tt:Uri></trt:MediaUri>".to_string()
+                } else if req.contains("GetStreamUri") && req.contains("profB") {
+                    "<trt:MediaUri><tt:Uri>rtsp://127.0.0.1/cam/realmonitor?channel=2&amp;subtype=0</tt:Uri></trt:MediaUri>".to_string()
                 } else if req.contains("GetNodes") {
                     "<tptz:Node/>".to_string()
                 } else if req.contains("Shutdown") {
@@ -3461,11 +3835,13 @@ mod t {
         });
 
         let mut a = onvif::Ptz::new_with_port("127.0.0.1", port, "u", "p");
-        a.connect("profA").unwrap();
+        a.connect(1, false, &|| false).unwrap();
         assert_eq!(a.host(), "127.0.0.1");
+        assert_eq!(a.profile(), "profA");
         let mut b = onvif::Ptz::new_with_port("127.0.0.1", port, "u", "p");
-        b.connect("profB").unwrap();
+        b.connect(2, false, &|| false).unwrap();
         assert_eq!(b.host(), "127.0.0.1");
+        assert_eq!(b.profile(), "profB");
         let arc_a = Arc::new(a);
         let arc_b = Arc::new(b);
         let errs = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -3487,7 +3863,7 @@ mod t {
 
         // Teste da corrida entre repetição de movimento e Stop: nunca envia Move após Stop
         let mut c_ok = onvif::Ptz::new_with_port("127.0.0.1", port, "u", "p");
-        c_ok.connect("profB").unwrap();
+        c_ok.connect(2, false, &|| false).unwrap();
         let arc_c = Arc::new(c_ok);
         let before_race = reqs.lock().unwrap().len();
         for _ in 0..20 {
@@ -5102,5 +5478,292 @@ mod t {
         let _ = std::fs::remove_dir_all(&conf_local);
         let _ = std::fs::remove_dir_all(&conf_other);
         let _ = std::fs::remove_dir_all(&cache_parent);
+    }
+
+    fn init_slint_test_platform() {
+        struct TestPlatform;
+        impl slint::platform::Platform for TestPlatform {
+            fn create_window_adapter(
+                &self,
+            ) -> Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        let _ = slint::platform::set_platform(Box::new(TestPlatform));
+    }
+
+    #[test]
+    fn nomes_precedencia_usuario_aparelho_e_padrao() {
+        let d = dev("DVR Loja", "10.0.0.10", 4);
+        let mut user = BTreeMap::new();
+        user.insert(1, "Portaria Manual".to_string());
+        user.insert(2, "".to_string()); // renomeado para vazio volta ao nome do aparelho
+
+        let mut from_dev = BTreeMap::new();
+        from_dev.insert(1, "Entrada DVR".to_string());
+        from_dev.insert(2, "Garagem".to_string());
+        from_dev.insert(3, "Fundos".to_string());
+        let ok_entry: Result<BTreeMap<u32, String>, String> = Ok(from_dev);
+
+        assert_eq!(channel_name(&user, Some(&ok_entry), 1), "Portaria Manual");
+        assert_eq!(channel_name(&user, Some(&ok_entry), 2), "Garagem");
+        assert_eq!(channel_name(&user, Some(&ok_entry), 3), "Fundos");
+        assert_eq!(channel_name(&user, Some(&ok_entry), 4), "Canal 4");
+
+        let rows = view_rows_from(&d, &user, Some(&ok_entry));
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, vec!["Portaria Manual", "Garagem", "Fundos", "Canal 4"]);
+
+        assert_eq!(mosaic_row_label(&d.name, 1, &user, Some(&ok_entry)), "DVR Loja — Canal 1 (Portaria Manual)");
+        assert_eq!(mosaic_row_label(&d.name, 2, &user, Some(&ok_entry)), "DVR Loja — Canal 2 (Garagem)");
+        assert_eq!(mosaic_row_label(&d.name, 4, &user, Some(&ok_entry)), "DVR Loja — Canal 4");
+
+        assert_eq!(
+            player_channel_names(&d, &user, Some(&ok_entry)),
+            vec!["Portaria Manual", "Garagem", "Fundos", "Canal 4"]
+        );
+
+        let err_entry: Result<BTreeMap<u32, String>, String> = Err(names::AUTH_ERR.into());
+        assert_eq!(channel_name(&user, Some(&err_entry), 1), "Portaria Manual");
+        assert_eq!(channel_name(&user, Some(&err_entry), 2), "Canal 2");
+        assert_eq!(channel_name(&user, None, 3), "Canal 3");
+    }
+
+    #[test]
+    fn busca_nomes_auth_nao_repete_e_outra_credencial_repete() {
+        let mut d_bad = dev("DVR1", "10.0.0.20", 8);
+        d_bad.pass = "errada".into();
+        let mut cam = dev("Cam1", "10.0.0.21", 1);
+        cam.typ = "cam".into();
+
+        let mut s = S {
+            devices: vec![d_bad.clone(), cam.clone()],
+            ..Default::default()
+        };
+
+        // Câmera sozinha nunca busca; DVR busca uma vez e marca em andamento
+        let batch1 = take_dev_names_batch(&mut s, vec![d_bad.clone(), cam.clone(), d_bad.clone()], true);
+        assert_eq!(batch1.len(), 1);
+        assert_eq!(batch1[0].name, "DVR1");
+        assert!(!should_fetch_dev_names(&s, &d_bad, true));
+        assert!(!should_fetch_dev_names(&s, &cam, true));
+
+        // Erro de credencial impede novas tentativas com a mesma chave
+        let key_bad = dev_name_key(&d_bad);
+        assert!(!record_dev_names_result(&mut s, &key_bad, Err(names::AUTH_ERR.into())));
+        assert!(!should_fetch_dev_names(&s, &d_bad, true));
+        assert!(!should_fetch_dev_names(&s, &d_bad, false));
+        assert!(take_dev_names_batch(&mut s, vec![d_bad.clone()], true).is_empty());
+
+        // Outra credencial (senha alterada) permite buscar novamente
+        let mut d_ok = d_bad.clone();
+        d_ok.pass = "certa".into();
+        s.devices[0] = d_ok.clone();
+        assert!(should_fetch_dev_names(&s, &d_ok, false));
+        let batch2 = take_dev_names_batch(&mut s, vec![d_ok.clone()], false);
+        assert_eq!(batch2.len(), 1);
+
+        // Erro transiente: mosaico (retry=false) não repete, nova abertura (retry=true) repete
+        let key_ok = dev_name_key(&d_ok);
+        assert!(!record_dev_names_result(&mut s, &key_ok, Err("timeout".into())));
+        assert!(!should_fetch_dev_names(&s, &d_ok, false));
+        assert!(should_fetch_dev_names(&s, &d_ok, true));
+
+        // Resultado de dispositivo removido/alterado no meio é descartado pela chave
+        let mut d_gone = dev("Antigo", "10.0.0.99", 4);
+        d_gone.pass = "x".into();
+        let key_gone = dev_name_key(&d_gone);
+        s.dev_names_busy.insert(key_gone.clone());
+        let mut map = BTreeMap::new();
+        map.insert(1, "Portao".to_string());
+        assert!(!record_dev_names_result(&mut s, &key_gone, Ok(map)));
+        assert!(!s.dev_names.contains_key(&key_gone));
+        assert!(!s.dev_names_busy.contains(&key_gone));
+    }
+
+    #[test]
+    fn trocar_canal_invalida_ptz_e_envia_stop_ao_alvo_antigo() {
+        init_slint_test_platform();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reqs_c = reqs.clone();
+        let h = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut hdr_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    if n == 0 { break; }
+                    raw.extend_from_slice(&buf[..n]);
+                    if hdr_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        hdr_end = Some(pos + 4);
+                        for line in String::from_utf8_lossy(&raw[..pos + 4]).lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = hdr_end && raw.len() >= end + content_len { break; }
+                }
+                let req = String::from_utf8_lossy(&raw).into_owned();
+                reqs_c.lock().unwrap().push(req.clone());
+                let body = if req.contains("GetSystemDateAndTime") {
+                    "<UTCDateTime><Time><Hour>12</Hour><Minute>0</Minute><Second>0</Second></Time><Date><Year>2026</Year><Month>12</Month><Day>27</Day></Date></UTCDateTime>".to_string()
+                } else if req.contains("GetCapabilities") {
+                    format!("<tt:Media><tt:XAddr>http://127.0.0.1:{port}/m</tt:XAddr></tt:Media><tt:PTZ><tt:XAddr>http://127.0.0.1:{port}/z</tt:XAddr></tt:PTZ>")
+                } else if req.contains("GetProfiles") {
+                    r#"<trt:Profiles token="profOld"><tt:PTZConfiguration token="cOld"/></trt:Profiles>"#.to_string()
+                } else if req.contains("GetStreamUri") {
+                    "<trt:MediaUri><tt:Uri>rtsp://127.0.0.1/cam/realmonitor?channel=1&amp;subtype=0</tt:Uri></trt:MediaUri>".to_string()
+                } else if req.contains("GetNodes") {
+                    "<tptz:Node/>".to_string()
+                } else if req.contains("Shutdown") {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    break;
+                } else {
+                    "<ok/>".to_string()
+                };
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut old_ptz = onvif::Ptz::new_with_port("127.0.0.1", port, "u", "p");
+        old_ptz.connect(1, false, &|| false).unwrap();
+        let move_flag = Arc::new(AtomicBool::new(false));
+        let sh = Arc::new(Mutex::new(S {
+            ptz: Some(Arc::new(old_ptz)),
+            ptz_gen: 7,
+            ptz_move_stop: Some(move_flag.clone()),
+            ..Default::default()
+        }));
+
+        let ui = MainWindow::new().unwrap();
+        ui.set_ptz_on(true);
+        ui.set_z_ready(true);
+        let w = ui.as_weak();
+
+        // Troca de canal para e invalida PTZ antes do nav; erro de nav fecha painel
+        nav_player(&ui, &sh, &w, 1, None);
+        ptz_flush();
+
+        let _ = ureq::post(&format!("http://127.0.0.1:{port}/m")).send("Shutdown");
+        h.join().unwrap();
+
+        {
+            let s = sh.lock().unwrap();
+            assert_eq!(s.ptz_gen, 8);
+            assert!(s.ptz.is_none());
+        }
+        assert!(move_flag.load(SeqCst));
+        assert!(!ui.get_z_ready());
+        assert!(!ui.get_ptz_on());
+        let log = reqs.lock().unwrap();
+        assert!(log.iter().any(|r| r.contains("<Stop ") && r.contains("profOld")));
+    }
+
+    #[test]
+    fn camera_sozinha_tem_v_single_e_escapes_do_painel_ptz() {
+        init_slint_test_platform();
+
+        let mut cam = dev("Cam Portao", "127.0.0.1", 1);
+        cam.typ = "cam".into();
+        let dvr = dev("DVR Sede", "127.0.0.1", 4);
+        let conf = rtsp::private_dir().unwrap();
+        let mut dev_names = HashMap::new();
+        dev_names.insert(dev_name_key(&dvr), Ok(BTreeMap::new()));
+        let sh = Arc::new(Mutex::new(S {
+            conf: conf.clone(),
+            devices: vec![cam, dvr],
+            dev_names,
+            ..Default::default()
+        }));
+
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(1000, 640));
+        let w = ui.as_weak();
+
+        // Abrir DVR: v-single = false, abre modal "view", não chama live direto
+        let mut live_called = 0usize;
+        ui.set_sel(1);
+        open_device_with_live(&ui, &sh, &w, |_, _, _| { live_called += 1; });
+        assert!(!ui.get_v_single());
+        assert_eq!(ui.get_modal(), "view");
+        assert_eq!(live_called, 0);
+
+        // Abrir câmera sozinha: v-single = true, não abre modal "view", v-sel = 0, chama live direto
+        ui.set_modal("".into());
+        ui.set_sel(0);
+        ui.set_v_sel(3);
+        open_device_with_live(&ui, &sh, &w, |_, _, _| { live_called += 1; });
+        assert!(ui.get_v_single());
+        assert_eq!(ui.get_v_sel(), 0);
+        assert_ne!(ui.get_modal(), "view");
+        assert_eq!(live_called, 1);
+
+        // No player: Esc com ptz-on fecha só o painel; sem ptz-on fecha o player; tecla "p" alterna
+        let ptz_closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ptz_opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let player_closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let c = ptz_closes.clone();
+            let ui_w = ui.as_weak();
+            ui.on_ptz_close(move || {
+                c.fetch_add(1, SeqCst);
+                if let Some(u) = ui_w.upgrade() {
+                    u.set_ptz_on(false);
+                }
+            });
+        }
+        {
+            let c = ptz_opens.clone();
+            let ui_w = ui.as_weak();
+            ui.on_open_ptz(move || {
+                c.fetch_add(1, SeqCst);
+                if let Some(u) = ui_w.upgrade() {
+                    u.set_ptz_on(true);
+                }
+            });
+        }
+        {
+            let c = player_closes.clone();
+            ui.on_player_close(move || {
+                c.fetch_add(1, SeqCst);
+            });
+        }
+
+        let send_key = |k: slint::SharedString| {
+            ui.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text: k.clone() });
+            ui.window().dispatch_event(slint::platform::WindowEvent::KeyReleased { text: k });
+        };
+
+        ui.set_page("player".into());
+        ui.set_modal("".into());
+        slint::platform::update_timers_and_animations();
+
+        send_key("p".into());
+        assert_eq!(ptz_opens.load(SeqCst), 1);
+        assert!(ui.get_ptz_on());
+
+        send_key(slint::platform::Key::Escape.into());
+        assert_eq!(ptz_closes.load(SeqCst), 1);
+        assert_eq!(player_closes.load(SeqCst), 0);
+        assert!(!ui.get_ptz_on());
+
+        send_key(slint::platform::Key::Escape.into());
+        assert_eq!(player_closes.load(SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&conf);
     }
 }

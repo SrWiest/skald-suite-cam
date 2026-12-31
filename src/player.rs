@@ -192,11 +192,45 @@ pub(crate) struct SinglePlaylist {
     pub idx: usize,
     pub epoch: u64,
     pub device_name: String,
+    pub channel_names: Vec<String>,
+    pub single_cam: bool,
     pub show_info: bool,
     pub watchdog: SlotWatchdog,
 }
 
 impl SinglePlaylist {
+    pub fn custom_channel_name(&self) -> Option<&str> {
+        let ch_num = self.idx + 1;
+        let name = self.channel_names.get(self.idx).map(String::as_str)?.trim();
+        if name.is_empty() || name == format!("Canal {ch_num}") {
+            None
+        } else {
+            Some(name)
+        }
+    }
+
+    pub fn title(&self) -> String {
+        if self.single_cam {
+            return self.device_name.clone();
+        }
+        if let Some(ch_name) = self.custom_channel_name() {
+            format!("{} — {} ({}/{})", self.device_name, ch_name, self.idx + 1, self.urls.len())
+        } else {
+            format!("{} — canal {}/{}", self.device_name, self.idx + 1, self.urls.len())
+        }
+    }
+
+    pub fn loading_title(&self) -> String {
+        if self.single_cam {
+            return format!("{} — carregando…", self.device_name);
+        }
+        if let Some(ch_name) = self.custom_channel_name() {
+            format!("{} — carregando {} ({}/{})", self.device_name, ch_name, self.idx + 1, self.urls.len())
+        } else {
+            format!("{} — carregando canal {}/{}", self.device_name, self.idx + 1, self.urls.len())
+        }
+    }
+
     pub fn set_play(&mut self, urls: &[String], start: usize, now: Instant) -> Result<String, String> {
         if urls.is_empty() || start >= urls.len() {
             return Err("canal inválido".into());
@@ -235,7 +269,7 @@ impl SinglePlaylist {
             return None;
         }
         if !was_confirmed && !self.show_info {
-            Some(Some(format!("{} — canal {}/{}", self.device_name, self.idx + 1, self.urls.len())))
+            Some(Some(self.title()))
         } else {
             Some(None)
         }
@@ -457,6 +491,11 @@ fn prop_str(h: *mut c_void, name: &str) -> Option<String> {
         mpv_free(p as *mut c_void);
         Some(s)
     }
+}
+
+/// Tempo do quadro na tela. `time-pos` e não `video-pts`, que o mpv não tem.
+fn frame_pos(h: *mut c_void) -> Option<f64> {
+    prop_str(h, "time-pos")?.parse().ok()
 }
 
 fn drain_events(g: &mut Gl) -> Option<u64> {
@@ -722,7 +761,7 @@ pub fn init(ui: &MainWindow) -> bool {
                             let Some(Some(g)) = v.first_mut() else { return };
                             let ended_gen = drain_events(g);
                             let path = prop_str(g.mpv, "path");
-                            let pts = prop_str(g.mpv, "video-pts").and_then(|x| x.parse::<f64>().ok());
+                            let pts = frame_pos(g.mpv);
                             let now = Instant::now();
                             let mut sg = SINGLE.lock().unwrap();
                             let Some(sp) = sg.as_mut() else { return };
@@ -827,7 +866,7 @@ pub fn init(ui: &MainWindow) -> bool {
                                     msgs_model.set_row_data(k, "Sem imagem".into());
                                 }
                                 let path = prop_str(g.mpv, "path");
-                                let pts = prop_str(g.mpv, "video-pts").and_then(|x| x.parse::<f64>().ok());
+                                let pts = frame_pos(g.mpv);
                                 if path.as_deref() != Some(wd.url.as_str()) {
                                     imgs_model.set_row_data(k, Default::default());
                                     continue;
@@ -900,10 +939,29 @@ fn cmd(h: *mut c_void, s: &str) {
     }
 }
 
-pub fn set_device_name(name: &str) {
+pub fn set_device_name(name: &str, channel_names: Vec<String>, single_cam: bool) {
     let mut sg = SINGLE.lock().unwrap();
     let sp = sg.get_or_insert_with(SinglePlaylist::default);
     sp.device_name = name.to_string();
+    sp.channel_names = channel_names;
+    sp.single_cam = single_cam;
+}
+
+pub fn update_channel_names(channel_names: Vec<String>) -> Option<String> {
+    let mut sg = SINGLE.lock().unwrap();
+    let sp = sg.as_mut()?;
+    sp.channel_names = channel_names;
+    if sp.show_info {
+        None
+    } else if sp.watchdog.confirmed {
+        Some(sp.title())
+    } else {
+        Some(sp.loading_title())
+    }
+}
+
+pub fn loading_title() -> Option<String> {
+    SINGLE.lock().unwrap().as_ref().map(SinglePlaylist::loading_title)
 }
 
 pub fn mark_info_shown() {
@@ -1055,6 +1113,27 @@ pub fn info() -> String {
 mod t {
     use super::*;
 
+    /// O mpv ignora em silêncio propriedade inexistente: sem posição, nenhum quadro é confirmado e a tela fica preta.
+    #[test]
+    fn posicao_do_quadro_avanca_no_mpv_real() {
+        let h = unsafe { mpv_create() };
+        assert!(!h.is_null());
+        for (k, v) in [("config", "no"), ("terminal", "no"), ("vo", "null"), ("audio", "no")] { opt(h, k, v); }
+        assert!(unsafe { mpv_initialize(h) } >= 0);
+        cmdv(h, &["loadfile", "av://lavfi:testsrc=rate=10", "replace"]).unwrap();
+        let mut wd = SlotWatchdog::default();
+        wd.start("av://lavfi:testsrc=rate=10".into(), Instant::now());
+        let t0 = Instant::now();
+        let mut frames = 0;
+        while frames < 3 && t0.elapsed() < Duration::from_secs(10) {
+            let path = prop_str(h, "path");
+            if wd.on_render(Instant::now(), true, frame_pos(h), path.as_deref()) { frames += 1; }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        unsafe { mpv_terminate_destroy(h) };
+        assert_eq!(frames, 3);
+    }
+
     #[test]
     fn e01_troca_rapida_e_eof_nao_trocam_canal() {
         let t0 = Instant::now();
@@ -1094,7 +1173,7 @@ mod t {
             let mut sg = SINGLE.lock().unwrap();
             *sg = None;
         }
-        set_device_name("DVR Portaria");
+        set_device_name("DVR Portaria", vec![], false);
         let t0 = Instant::now();
         let urls = vec!["rtsp://c/1".into(), "rtsp://c/2".into(), "rtsp://c/3".into()];
         let mut sg = SINGLE.lock().unwrap();
@@ -1117,6 +1196,21 @@ mod t {
         assert_eq!(
             sp.on_frame_rendered(t0 + Duration::from_millis(400), Some(0.1), Some("rtsp://c/3")),
             Some(Some("DVR Portaria — canal 3/3".into()))
+        );
+
+        // Canal com nome customizado exibe "DVR — Nome (pos/total)"
+        sp.channel_names = vec!["Portaria".into(), "Canal 2".into(), "Entrada".into()];
+        assert_eq!(sp.title(), "DVR Portaria — Entrada (3/3)");
+        sp.step_nav(0, Some(1), t0 + Duration::from_millis(500)).unwrap();
+        assert_eq!(sp.title(), "DVR Portaria — canal 2/3");
+
+        // Câmera sozinha exibe apenas o nome do dispositivo
+        sp.device_name = "Cam Frente".into();
+        sp.single_cam = true;
+        sp.set_play(&["rtsp://c/1".into()], 0, t0 + Duration::from_millis(600)).unwrap();
+        assert_eq!(
+            sp.on_frame_rendered(t0 + Duration::from_millis(700), Some(0.1), Some("rtsp://c/1")),
+            Some(Some("Cam Frente".into()))
         );
     }
 

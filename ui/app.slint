@@ -13,7 +13,7 @@ global T {
 }
 
 export struct DeviceRow { name: string, typ: string, ip: string, brand: string, status: string, level: int, shown: bool, thumb: image, has-thumb: bool }
-export struct ChRow { label: string, on: bool, ptz: bool }
+export struct ChRow { label: string, on: bool }
 export struct WallTile { title: string, img: image, has-img: bool, err: bool, last-ok: string }
 export struct DiagRow { ch: int, status: string }
 
@@ -80,8 +80,8 @@ component Modal inherits Rectangle {
         box := VerticalLayout {
             padding: 22px; spacing: 14px;
             HorizontalLayout {
-                Text { text: root.title; color: T.text; font-size: 18px; font-weight: 700; vertical-alignment: center; }
-                Rectangle { }
+                spacing: 8px;
+                Text { text: root.title; color: T.text; font-size: 18px; font-weight: 700; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
                 Rectangle { width: 28px; height: 28px; border-radius: 14px; background: xa.has-hover ? T.line : transparent;
                     Text { text: "✕"; color: T.muted; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
                     xa := TouchArea { clicked => { root.close(); } mouse-cursor: pointer; } }
@@ -117,7 +117,7 @@ export component MainWindow inherits Window {
 
     // ---- estado ----
     in-out property <string> page: "login"; // login | main | wall
-    in-out property <string> modal: "";     // form | view | mosaic | diag | backup | playback | ptz | prompt | confirm
+    in-out property <string> modal: "";     // form | view | mosaic | diag | backup | playback | prompt | confirm
     in property <[DeviceRow]> devices;
     in-out property <int> sel: -1;
     in-out property <string> stream: "Principal";
@@ -147,6 +147,7 @@ export component MainWindow inherits Window {
     in property <string> v-title;
     in property <[ChRow]> v-ch;
     in-out property <int> v-sel: 0;
+    in-out property <bool> v-single: false;
     // mosaic
     in property <[ChRow]> m-ch;
     // wall
@@ -164,6 +165,7 @@ export component MainWindow inherits Window {
     in-out property <int> dl-pct;
     in-out property <string> dl-label;
     // ptz
+    in-out property <bool> ptz-on: false;
     in property <string> z-info;
     in property <bool> z-ready;
     in property <bool> z-zoom;
@@ -191,6 +193,7 @@ export component MainWindow inherits Window {
     callback do-playback(bool);
     callback download-cancel();
     callback open-ptz();
+    callback view-ptz();
     callback ptz-move(float, float, float);
     callback ptz-stop();
     callback ptz-close();
@@ -344,17 +347,24 @@ export component MainWindow inherits Window {
         HorizontalLayout { spacing: 8px; alignment: end; Btn { text: "Cancelar"; clicked => { root.close-modal(); } } Btn { text: "Salvar"; kind: "primary"; clicked => { root.save-form(); } } }
     }
 
-    if modal == "view": Modal { title: root.v-title; w: 520px; close => { root.close-modal(); }
+    if modal == "view": Modal { title: root.v-title; w: 540px; close => { root.close-modal(); }
         Rectangle { height: 300px; background: T.bg; border-radius: 10px; clip: true;
             Flickable { content-height: vl.preferred-height;
                 vl := VerticalLayout { padding: 6px; spacing: 3px; alignment: start;
                     for c[i] in root.v-ch: Rectangle { height: 34px; border-radius: 8px; background: i == root.v-sel ? #10B98126 : (va.has-hover ? T.surface2 : transparent);
-                        Text { x: 12px; text: c.label; color: i == root.v-sel ? T.primary : T.text; font-size: 13px; vertical-alignment: center; height: parent.height; }
-                        va := TouchArea { clicked => { root.v-sel = i; } double-clicked => { root.v-sel = i; root.live(); } } } } } }
+                        HorizontalLayout { padding-left: 10px; padding-right: 12px; spacing: 10px;
+                            Rectangle { width: 32px; height: 22px; y: (parent.height - self.height) / 2; border-radius: 6px; background: i == root.v-sel ? T.primary : T.surface2;
+                                Text { text: i + 1; color: i == root.v-sel ? T.on-primary : T.muted; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } }
+                            Text { text: c.label; color: i == root.v-sel ? T.primary : T.text; font-size: 13px; font-weight: 600; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                        }
+                        va := TouchArea {
+                            clicked => { if i != root.v-sel && root.ptz-on { root.ptz-close(); } root.v-sel = i; }
+                            double-clicked => { if i != root.v-sel && root.ptz-on { root.ptz-close(); } root.v-sel = i; root.live(); }
+                        } } } } }
         HorizontalLayout { spacing: 8px;
-            Btn { text: "Live"; kind: "primary"; clicked => { root.live(); } }
+            Btn { text: "Ao vivo"; kind: "primary"; clicked => { root.live(); } }
             Btn { text: "Playback"; clicked => { root.open-playback(); } }
-            Btn { text: "PTZ"; enabled: root.v-sel >= 0 && root.v-sel < root.v-ch.length && root.v-ch[root.v-sel].ptz; clicked => { root.open-ptz(); } }
+            Btn { text: "PTZ"; enabled: root.v-sel >= 0 && root.v-sel < root.v-ch.length; clicked => { root.view-ptz(); } }
             Btn { text: "Renomear"; clicked => { root.rename(); } }
             Rectangle { }
             Btn { text: "Voltar"; clicked => { root.close-modal(); } } }
@@ -398,34 +408,13 @@ export component MainWindow inherits Window {
         Btn { text: "Importar configuração (.bak)"; clicked => { root.import-bak(); } }
     }
 
-    if modal == "playback": Modal { title: "Playback"; close => { root.modal = "view"; }
+    if modal == "playback": Modal { title: "Playback"; close => { root.modal = root.v-single ? "" : "view"; }
         HorizontalLayout { spacing: 10px; Field { label: "DATA (AAAA-MM-DD)"; text <=> root.p-date; accepted => { root.do-playback(false); } } Field { label: "HORA (HH:MM)"; text <=> root.p-time; accepted => { root.do-playback(false); } } }
         Field { label: "DURAÇÃO (MINUTOS)"; text <=> root.p-dur; accepted => { root.do-playback(false); } }
         HorizontalLayout { spacing: 8px; alignment: end;
-            Btn { text: "Cancelar"; clicked => { root.modal = "view"; } }
+            Btn { text: "Cancelar"; clicked => { root.modal = root.v-single ? "" : "view"; } }
             Btn { text: "Baixar MP4"; clicked => { root.do-playback(true); } }
             Btn { text: "Reproduzir"; kind: "primary"; clicked => { root.do-playback(false); } } }
-    }
-
-    if modal == "ptz": Modal { title: "PTZ"; w: 340px; close => { root.ptz-close(); }
-        Rectangle { init => { ptz_fs.focus(); } height: 0px; }
-        ptz_fs := FocusScope {
-            changed has-focus => { if (!self.has-focus) { root.ptz-stop(); } }
-        }
-        Text { text: root.z-info; color: T.muted; font-size: 12px; wrap: word-wrap; }
-        HorizontalLayout { alignment: center;
-            GridLayout { spacing: 8px;
-                Row { Rectangle { width: 64px; height: 64px; } PadBtn { glyph: "▲"; enabled: root.z-ready; down => { root.ptz-move(0, 0.5, 0); } up => { root.ptz-stop(); } } Rectangle { } }
-                Row { PadBtn { glyph: "◀"; enabled: root.z-ready; down => { root.ptz-move(-0.5, 0, 0); } up => { root.ptz-stop(); } }
-                      Rectangle { width: 64px; height: 64px; border-radius: 32px; background: T.bg; }
-                      PadBtn { glyph: "▶"; enabled: root.z-ready; down => { root.ptz-move(0.5, 0, 0); } up => { root.ptz-stop(); } } }
-                Row { Rectangle { } PadBtn { glyph: "▼"; enabled: root.z-ready; down => { root.ptz-move(0, -0.5, 0); } up => { root.ptz-stop(); } } Rectangle { } }
-            } }
-        if root.z-zoom: HorizontalLayout { spacing: 8px; alignment: center;
-            PadBtn { glyph: "－"; enabled: root.z-ready; down => { root.ptz-move(0, 0, -0.5); } up => { root.ptz-stop(); } }
-            PadBtn { glyph: "＋"; enabled: root.z-ready; down => { root.ptz-move(0, 0, 0.5); } up => { root.ptz-stop(); } }
-        }
-        HorizontalLayout { alignment: end; Btn { text: "Voltar"; clicked => { root.ptz-close(); } } }
     }
 
     if modal == "prompt": Modal { title: root.pr-title; w: 380px; close => { root.close-modal(); }
@@ -481,37 +470,104 @@ export component MainWindow inherits Window {
         Rectangle { init => { fs.focus(); } height: 0px; }
         Rectangle { y: 0px; height: 52px; background: #0A0D12CC;
             HorizontalLayout { padding: 8px; spacing: 8px;
-                Btn { text: "◀"; clicked => { root.player-nav(-1); } }
-                Btn { text: "▶"; clicked => { root.player-nav(1); } }
-                Text { text: root.player-title; color: T.text; font-size: 15px; font-weight: 700; vertical-alignment: center; }
-                Rectangle { }
-                Text { text: "← → troca · 1-9 pula · F tela cheia · Esc volta"; color: T.muted; font-size: 12px; vertical-alignment: center; }
+                if !root.v-single: Btn { text: "◀"; clicked => { root.player-nav(-1); } }
+                if !root.v-single: Btn { text: "▶"; clicked => { root.player-nav(1); } }
+                Text { text: root.player-title; color: T.text; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 80px; }
+                if !root.v-single && root.width >= 1120px: Text { text: "← → troca · 1-9 pula · F tela cheia · Esc volta"; color: T.muted; font-size: 12px; vertical-alignment: center; }
+                if root.v-single && root.width >= 960px: Text { text: "F tela cheia · Esc volta"; color: T.muted; font-size: 12px; vertical-alignment: center; }
+                Btn { text: "PTZ"; kind: root.ptz-on ? "primary" : "ghost"; clicked => { if root.ptz-on { root.ptz-close(); } else { root.open-ptz(); } } }
+                Btn { text: "Playback"; clicked => { root.player-close(); root.open-playback(); } }
                 Btn { text: "Tela cheia"; clicked => { root.player-fs(); } }
                 Btn { text: "Voltar"; kind: "primary"; clicked => { root.player-close(); } }
             } }
     }
 
+    // ================= PAINEL PTZ (flutuante por cima do vídeo / view) =================
+    if root.ptz-on: Rectangle {
+        x: root.width - self.width - 16px;
+        y: root.height - self.height - 16px;
+        width: 224px;
+        height: ptz_box.preferred-height;
+        background: #141A22D8;
+        border-radius: 14px;
+        border-width: 1px;
+        border-color: T.line;
+        clip: true;
+        TouchArea { clicked => { } }
+        ptz_box := VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: root.v-single ? "PTZ" : "PTZ — canal " + (root.v-sel + 1); color: T.text; font-size: 13px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                Rectangle {
+                    width: 26px; height: 26px; border-radius: 13px;
+                    background: pxa.has-hover ? T.line : transparent;
+                    Text { text: "✕"; color: T.muted; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                    pxa := TouchArea { clicked => { root.ptz-close(); } mouse-cursor: pointer; }
+                }
+            }
+            Text { text: root.z-info; color: T.muted; font-size: 11px; wrap: word-wrap; }
+            HorizontalLayout {
+                alignment: center;
+                GridLayout {
+                    spacing: 6px;
+                    Row {
+                        Rectangle { width: 46px; height: 46px; }
+                        PadBtn { width: 46px; height: 46px; border-radius: 12px; glyph: "▲"; enabled: root.z-ready; down => { root.ptz-move(0, 0.5, 0); } up => { root.ptz-stop(); } }
+                        Rectangle { width: 46px; height: 46px; }
+                    }
+                    Row {
+                        PadBtn { width: 46px; height: 46px; border-radius: 12px; glyph: "◀"; enabled: root.z-ready; down => { root.ptz-move(-0.5, 0, 0); } up => { root.ptz-stop(); } }
+                        Rectangle { width: 46px; height: 46px; border-radius: 23px; background: T.bg; }
+                        PadBtn { width: 46px; height: 46px; border-radius: 12px; glyph: "▶"; enabled: root.z-ready; down => { root.ptz-move(0.5, 0, 0); } up => { root.ptz-stop(); } }
+                    }
+                    Row {
+                        Rectangle { width: 46px; height: 46px; }
+                        PadBtn { width: 46px; height: 46px; border-radius: 12px; glyph: "▼"; enabled: root.z-ready; down => { root.ptz-move(0, -0.5, 0); } up => { root.ptz-stop(); } }
+                        Rectangle { width: 46px; height: 46px; }
+                    }
+                }
+            }
+            if root.z-zoom: HorizontalLayout {
+                spacing: 8px; alignment: center;
+                PadBtn { width: 46px; height: 46px; border-radius: 12px; glyph: "－"; enabled: root.z-ready; down => { root.ptz-move(0, 0, -0.5); } up => { root.ptz-stop(); } }
+                PadBtn { width: 46px; height: 46px; border-radius: 12px; glyph: "＋"; enabled: root.z-ready; down => { root.ptz-move(0, 0, 0.5); } up => { root.ptz-stop(); } }
+            }
+        }
+    }
+
     changed modal => { if self.page == "main" && self.modal == "" { fs.focus(); } }
     changed page => { if self.page == "main" && self.modal == "" { fs.focus(); } }
+    changed ptz-on => { if self.ptz-on && (self.page == "player" || self.modal == "view") { fs.focus(); } }
 
     // atalhos: Ctrl+F busca, Ctrl+N novo, Enter abre, Esc fecha, Del exclui
     // cobre a janela: com focus-on-click, engoliria o 1º clique depois de digitar num campo
     fs := FocusScope {
         focus-on-click: false;
         init => { self.focus(); }
+        changed has-focus => { if (!self.has-focus && root.ptz-on) { root.ptz-stop(); } }
         key-pressed(e) => {
             if root.page == "grid" { if e.text == Key.Escape { root.player-close(); return accept; } return reject; }
             if root.page == "player" {
-                if e.text == Key.Escape { root.player-close(); return accept; }
-                if e.text == Key.LeftArrow || e.text == Key.PageUp { root.player-nav(-1); return accept; }
-                if e.text == Key.RightArrow || e.text == Key.PageDown { root.player-nav(1); return accept; }
-                if e.text == "f" { root.player-fs(); return accept; }
-                if e.text == "i" { root.player-info(); return accept; }
-                if e.text >= "1" && e.text <= "9" { root.player-goto(e.text.to-float() - 1); return accept; }
+                if e.text == Key.Escape {
+                    if root.ptz-on { root.ptz-close(); } else { root.player-close(); }
+                    return accept;
+                }
+                if e.text == "p" || e.text == "P" {
+                    if root.ptz-on { root.ptz-close(); } else { root.open-ptz(); }
+                    return accept;
+                }
+                if !root.v-single && (e.text == Key.LeftArrow || e.text == Key.PageUp) { root.player-nav(-1); return accept; }
+                if !root.v-single && (e.text == Key.RightArrow || e.text == Key.PageDown) { root.player-nav(1); return accept; }
+                if e.text == "f" || e.text == "F" { root.player-fs(); return accept; }
+                if e.text == "i" || e.text == "I" { root.player-info(); return accept; }
+                if !root.v-single && e.text >= "1" && e.text <= "9" { root.player-goto(e.text.to-float() - 1); return accept; }
                 return reject;
             }
             if e.text == Key.Escape {
-                if root.modal == "ptz" { root.ptz-close(); return accept; }
+                if root.ptz-on { root.ptz-close(); return accept; }
+                if root.modal == "playback" { root.modal = root.v-single ? "" : "view"; return accept; }
                 if root.modal == "diag" { root.diag-cancel(); root.close-modal(); return accept; }
                 if root.modal != "" { root.close-modal(); } else if root.page == "wall" { root.close-wall(); }
                 return accept;

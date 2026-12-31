@@ -144,7 +144,7 @@ mp.observe_property("path", "string", function(_, p)
     save_path(active_pos, p)
 end)
 
-mp.observe_property("video-pts", "number", function(_, val)
+mp.observe_property("time-pos", "number", function(_, val)
     if val ~= nil and val ~= last_pts then
         last_pts = val
         last_pts_time = mp.get_time()
